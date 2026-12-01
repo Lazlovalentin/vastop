@@ -31,6 +31,7 @@ Numbered manifests demonstrating each CRD and common usage patterns.
 | `25-envvar-from-secret.yaml` | Account-level env var sourced from a Kubernetes Secret. |
 | `26-instance-group.yaml` | `VastInstanceGroup` — N replicas spread across distinct offers from one Order. |
 | `27-envvar-template.yaml` | Account-level env var composed from a template — $(VAR) placeholders filled from Secrets. |
+| `28-instance-blue-green.yaml` | Blue-green update on ref/template change — new rental health-gated via public IP before the old one is destroyed. |
 
 > **Health probing needs an exposed port.** `17`/`18` reference a template only
 > for brevity — for probing to actually map an external port, the referenced

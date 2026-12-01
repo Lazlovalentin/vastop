@@ -131,6 +131,29 @@ spec:
                       type: boolean
                       default: true
                       description: Wait for the replacement's health probe to pass before destroying the old rental.
+                updateStrategy:
+                  type: object
+                  description: |
+                    How refs/template changes are rolled out. Recreate (default)
+                    destroys the rental then launches a new one (downtime).
+                    BlueGreen launches the new rental alongside the old one,
+                    waits until it is Running and passes spec.healthCheck via
+                    its public IP, then destroys the old rental. On timeout the
+                    new rental is destroyed and the old one keeps serving.
+                  properties:
+                    type:
+                      type: string
+                      enum: [Recreate, BlueGreen]
+                      default: Recreate
+                    requireHealthy:
+                      type: boolean
+                      default: true
+                      description: Gate promotion on the health probe (needs spec.healthCheck; without it Running is enough).
+                    timeoutSeconds:
+                      type: integer
+                      minimum: 60
+                      default: 1800
+                      description: Abort the blue-green update if the new rental is not ready in time.
                 apiKeySecretRef:
                   type: object
                   required: [name]
@@ -207,6 +230,17 @@ spec:
                 rolloverResolvedOrder:
                   type: string
                   nullable: true
+                rolloverReason:
+                  type: string
+                  nullable: true
+                  description: Why the replacement was launched — Expiry (pre-expiry rollover) or BlueGreen (spec/template update).
+                rolloverRequireHealthy:
+                  type: boolean
+                  nullable: true
+                blueGreenFailedTemplate:
+                  type: string
+                  nullable: true
+                  description: Template marker whose blue-green update timed out; not retried until the template changes again.
       subresources:
         status: {}
       additionalPrinterColumns:
