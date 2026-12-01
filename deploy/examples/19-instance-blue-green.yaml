@@ -1,0 +1,28 @@
+# Blue-green updates: when templateRef/orderRef change, or the referenced
+# VastTemplate's spec changes, the operator launches the NEW ("green") rental
+# next to the running ("blue") one. It learns green's public IP and the
+# external port Vast.ai mapped for healthCheck.port, polls the health
+# endpoint, and destroys blue only once green answers 2xx. If green is not
+# healthy within timeoutSeconds it is destroyed and blue keeps serving.
+#
+# The template must expose healthCheck.port (spec.ports) so Vast.ai maps it.
+apiVersion: vast.ai/v1alpha1
+kind: VastInstance
+metadata:
+  name: inference-blue-green
+  namespace: default
+spec:
+  templateRef:
+    name: llm-inference
+  orderRef:
+    name: rtx4090-verified
+  healthCheck:
+    port: 8080
+    path: /healthz
+    initialDelaySeconds: 120
+  updateStrategy:
+    type: BlueGreen
+    requireHealthy: true
+    timeoutSeconds: 1800   # give up on green after 30 min, keep blue
+  apiKeySecretRef:
+    name: vastai-credentials

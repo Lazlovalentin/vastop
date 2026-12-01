@@ -22,6 +22,7 @@ Numbered manifests demonstrating each CRD and common usage patterns.
 | `16-alert-notify-only.yaml` | Production-style alert (notify only, long cooldown). |
 | `17-instance-healthcheck.yaml` | Worker HTTP health probe + WorkerUnhealthy alert with recreate. |
 | `18-instance-rollover.yaml` | Graceful pre-expiry rollover — launch + health-gate replacement before the rental ends. |
+| `19-instance-blue-green.yaml` | Blue-green update on ref/template change — green health-gated via public IP before blue is destroyed |
 
 ## Apply order
 

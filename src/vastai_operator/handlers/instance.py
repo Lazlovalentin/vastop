@@ -43,6 +43,41 @@ class RolloverConfig:
             require_healthy=bool(raw.get("requireHealthy", True)),
         )
 
+
+REASON_EXPIRY = "Expiry"
+REASON_BLUE_GREEN = "BlueGreen"
+
+
+@dataclass(frozen=True)
+class UpdateStrategy:
+    """How a VastInstance reacts to a templateRef/orderRef change or template drift.
+
+    ``Recreate`` (default) destroys the rental, then launches a new one.
+    ``BlueGreen`` launches the new ("green") rental alongside the old
+    ("blue") one, waits until green is Running and — when health-gated —
+    passes spec.healthCheck through its public IP, then destroys blue. If
+    green doesn't get ready within ``timeout_seconds`` it is destroyed and
+    blue keeps serving.
+    """
+
+    type: str = "Recreate"
+    require_healthy: bool = True
+    timeout_seconds: int = 1800
+
+    @property
+    def blue_green(self) -> bool:
+        return self.type == "BlueGreen"
+
+    @classmethod
+    def from_spec(cls, spec: dict[str, Any]) -> UpdateStrategy:
+        raw = spec.get("updateStrategy") or {}
+        return cls(
+            type=str(raw.get("type", "Recreate")),
+            require_healthy=bool(raw.get("requireHealthy", True)),
+            timeout_seconds=int(raw.get("timeoutSeconds", 1800)),
+        )
+
+
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
 PLURAL = "vastinstances"
@@ -131,6 +166,20 @@ async def on_update(
         return
 
     client = _client_for(spec, namespace)
+    strategy = UpdateStrategy.from_spec(spec)
+    if strategy.blue_green:
+        # A replacement already in flight was built from the old refs.
+        stale = status.get("rolloverInstanceId")
+        if stale:
+            await _destroy_quietly(client, int(stale), logger)
+            _clear_rollover(patch)
+        logger.info("Refs changed (%s); blue-green replacing instance %s", changed, instance_id)
+        await _start_replacement(
+            spec, patch, namespace, REASON_BLUE_GREEN, strategy.require_healthy,
+            "Blue-green update after ref change",
+        )
+        return
+
     logger.info("Refs changed (%s); destroying instance %s and recreating", changed, instance_id)
     await client.destroy_instance(int(instance_id))
     patch.status["instanceId"] = None
@@ -195,7 +244,26 @@ async def sync_status(
     if not instance_id:
         return
 
-    if _check_template_drift(spec, status, namespace):
+    strategy = UpdateStrategy.from_spec(spec)
+    replacement_started = False
+    in_flight = bool(status.get("rolloverInstanceId"))
+    if strategy.blue_green and not in_flight and _check_template_drift(spec, status, namespace):
+        marker = _live_template_marker(spec, namespace)
+        if marker and marker == status.get("blueGreenFailedTemplate"):
+            # This template version already failed its blue-green gate;
+            # don't relaunch every sync. A new template version retries.
+            pass
+        else:
+            logger.info(
+                "VastTemplate drift detected (was %s); blue-green replacing instance %s",
+                status.get("resolvedTemplate"), instance_id,
+            )
+            await _start_replacement(
+                spec, patch, namespace, REASON_BLUE_GREEN, strategy.require_healthy,
+                "Blue-green update after VastTemplate change",
+            )
+            replacement_started = True
+    elif not strategy.blue_green and _check_template_drift(spec, status, namespace):
         logger.info(
             "VastTemplate drift detected (was %s); destroying instance %s and recreating",
             status.get("resolvedTemplate"),
@@ -239,7 +307,53 @@ async def sync_status(
         if external is not None:
             patch.status["healthExternalPort"] = external
 
+    if replacement_started:
+        return  # green launched this tick; promotion is checked next sync
     await _maybe_rollover(spec, status, patch, state, client, namespace, logger)
+
+
+def _live_template_marker(spec: dict[str, Any], namespace: str) -> str | None:
+    name = (spec.get("templateRef") or {}).get("name")
+    if not name:
+        return None
+    try:
+        return fetch_template(namespace, name).resolved_marker
+    except kopf.TemporaryError:
+        return None
+
+
+async def _destroy_quietly(client: VastClient, instance_id: int, logger: logging.Logger) -> None:
+    try:
+        await client.destroy_instance(instance_id)
+    except VastAPIError as exc:
+        logger.warning("Destroy of instance %s failed: %s", instance_id, exc)
+
+
+async def _start_replacement(
+    spec: dict[str, Any],
+    patch: kopf.Patch,
+    namespace: str,
+    reason: str,
+    require_healthy: bool,
+    message: str,
+) -> None:
+    """Launch a replacement rental next to the current one (rollover slot)."""
+    try:
+        result = await launch_instance(spec, namespace)
+    except LaunchError as exc:
+        raise kopf.TemporaryError(f"Replacement launch failed: {exc}", delay=60) from exc
+
+    patch.status["rolloverInstanceId"] = result.instance_id
+    patch.status["rolloverOfferId"] = result.offer_id
+    patch.status["rolloverLaunchTime"] = dt.datetime.now(dt.UTC).isoformat()
+    patch.status["rolloverResolvedTemplate"] = result.template.resolved_marker
+    patch.status["rolloverResolvedOrder"] = result.order.resolved_marker
+    patch.status["rolloverReason"] = reason
+    patch.status["rolloverRequireHealthy"] = require_healthy
+    patch.status["message"] = (
+        f"{message}: replacement {result.instance_id} launched, "
+        f"waiting for it to become healthy"
+    )
 
 
 async def _maybe_rollover(
@@ -252,11 +366,14 @@ async def _maybe_rollover(
     logger: logging.Logger,
 ) -> None:
     cfg = RolloverConfig.from_spec(spec)
-    if cfg is None:
-        return
 
+    # Finish any in-flight replacement — a blue-green one runs even when
+    # pre-expiry rollover is disabled.
     if status.get("rolloverInstanceId"):
         await _finish_rollover(spec, status, patch, cfg, client, logger)
+        return
+
+    if cfg is None:
         return
 
     # Start a rollover only from a healthy steady state: the failure paths
@@ -271,19 +388,8 @@ async def _maybe_rollover(
         "Rental %s expires in %.0fs (<= %ds); launching replacement",
         state.id, remaining, cfg.before_expiry_seconds,
     )
-    try:
-        result = await launch_instance(spec, namespace)
-    except LaunchError as exc:
-        raise kopf.TemporaryError(f"Rollover launch failed: {exc}", delay=60) from exc
-
-    patch.status["rolloverInstanceId"] = result.instance_id
-    patch.status["rolloverOfferId"] = result.offer_id
-    patch.status["rolloverLaunchTime"] = dt.datetime.now(dt.UTC).isoformat()
-    patch.status["rolloverResolvedTemplate"] = result.template.resolved_marker
-    patch.status["rolloverResolvedOrder"] = result.order.resolved_marker
-    patch.status["message"] = (
-        f"Rollover in progress: replacement {result.instance_id} launched, "
-        f"waiting for it to become healthy"
+    await _start_replacement(
+        spec, patch, namespace, REASON_EXPIRY, cfg.require_healthy, "Rollover in progress"
     )
 
 
@@ -318,7 +424,7 @@ async def _finish_rollover(
     spec: dict[str, Any],
     status: dict[str, Any],
     patch: kopf.Patch,
-    cfg: RolloverConfig,
+    cfg: RolloverConfig | None,
     client: VastClient,
     logger: logging.Logger,
 ) -> None:
@@ -326,19 +432,27 @@ async def _finish_rollover(
 
     The old rental is kept alive until the replacement reports healthy —
     unless the old one already expired, in which case the replacement is
-    promoted as-is (better a booting worker than none).
+    promoted as-is (better a booting worker than none). A blue-green
+    replacement that misses updateStrategy.timeoutSeconds is destroyed and
+    the old rental keeps serving.
     """
     new_id = int(status["rolloverInstanceId"])
+    reason = status.get("rolloverReason") or REASON_EXPIRY
     new_state = await client.get_instance(new_id)
     if new_state is None:
         logger.warning("Rollover replacement %s disappeared; will relaunch", new_id)
         _clear_rollover(patch)
         return
 
+    stored = status.get("rolloverRequireHealthy")
+    if stored is not None:
+        require_healthy = bool(stored)
+    else:
+        require_healthy = cfg.require_healthy if cfg is not None else True
     hc = HealthCheckConfig.from_spec(spec)
-    health_gated = cfg.require_healthy and hc is not None
+    health_gated = require_healthy and hc is not None
     ready, new_external = await _replacement_ready(
-        new_state, hc, cfg.require_healthy, new_id, logger
+        new_state, hc, require_healthy, new_id, logger
     )
 
     raw_old_id = status.get("instanceId")
@@ -346,6 +460,23 @@ async def _finish_rollover(
     old_state = await client.get_instance(old_id) if old_id is not None else None
 
     if not ready and old_state is not None:
+        if reason == REASON_BLUE_GREEN:
+            timeout = UpdateStrategy.from_spec(spec).timeout_seconds
+            elapsed = seconds_since(status.get("rolloverLaunchTime"))
+            if elapsed is not None and elapsed > timeout:
+                logger.warning(
+                    "Blue-green replacement %s not ready after %.0fs; aborting, keeping %s",
+                    new_id, elapsed, old_id,
+                )
+                await _destroy_quietly(client, new_id, logger)
+                patch.status["blueGreenFailedTemplate"] = status.get(
+                    "rolloverResolvedTemplate"
+                )
+                patch.status["message"] = (
+                    f"Blue-green update aborted: replacement {new_id} not healthy "
+                    f"within {timeout}s; still serving {old_id}"
+                )
+                _clear_rollover(patch)
         return  # old still alive; keep waiting for the replacement
 
     if old_state is not None and old_id is not None:
@@ -368,7 +499,11 @@ async def _finish_rollover(
     patch.status["workerHealthy"] = True if ready and health_gated else None
     patch.status["healthFailureCount"] = 0
     patch.status["healthExternalPort"] = new_external
-    patch.status["message"] = f"Rolled over to instance {new_id} before rental expiry"
+    if reason == REASON_BLUE_GREEN:
+        patch.status["message"] = f"Blue-green update complete: now serving instance {new_id}"
+        patch.status["blueGreenFailedTemplate"] = None
+    else:
+        patch.status["message"] = f"Rolled over to instance {new_id} before rental expiry"
     _clear_rollover(patch)
 
 
@@ -378,6 +513,8 @@ def _clear_rollover(patch: kopf.Patch) -> None:
     patch.status["rolloverLaunchTime"] = None
     patch.status["rolloverResolvedTemplate"] = None
     patch.status["rolloverResolvedOrder"] = None
+    patch.status["rolloverReason"] = None
+    patch.status["rolloverRequireHealthy"] = None
 
 
 @kopf.timer(GROUP, VERSION, PLURAL, interval=CONFIG.health_probe_seconds, idle=10)
