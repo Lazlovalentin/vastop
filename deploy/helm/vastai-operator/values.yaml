@@ -56,6 +56,11 @@ rbac:
   # equivalent role out-of-band. Cluster scope is needed to read Secrets and
   # CRs across namespaces (get-only on Secrets — see the ClusterRole).
   create: true
+  # Namespaces whose Secrets the operator may read. Empty: all of them. List the
+  # namespaces that hold vast.ai resources when the cluster also has Secrets the
+  # operator must never see, such as a CA key. A resource elsewhere that names a
+  # Secret then fails with 403.
+  secretNamespaces: []
 
 resources:
   requests:

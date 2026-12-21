@@ -18,6 +18,7 @@ rules:
   - apiGroups: [""]
     resources: [namespaces]
     verbs: [list, watch, get]
+  {{- if not .Values.rbac.secretNamespaces }}
   # The operator only reads individual API-key / Slack-webhook secrets by name
   # (resolver.resolve_api_key, alert._read_webhook). Least privilege: `get`
   # only — never list/watch, so it cannot enumerate secrets cluster-wide.
@@ -26,6 +27,7 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get]
+  {{- end }}
   - apiGroups: [vast.ai]
     resources:
       - vastinstances
@@ -62,6 +64,36 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "vastai-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- range .Values.rbac.secretNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "vastai-operator.fullname" $ }}-secrets
+  namespace: {{ . }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "vastai-operator.fullname" $ }}-secrets
+  namespace: {{ . }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "vastai-operator.fullname" $ }}-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "vastai-operator.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
 ---
 # Leader election: the Lease that decides which replica is active.
 apiVersion: rbac.authorization.k8s.io/v1
