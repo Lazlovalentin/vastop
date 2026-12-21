@@ -13,7 +13,6 @@ from kubernetes.client import ApiException
 
 from tests.fake_k8s import FakeK8s
 from vastai_operator import resolver
-from vastai_operator.handlers import alert
 
 
 def _b64(value: str) -> str:
@@ -107,7 +106,6 @@ def test_secret_value(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("read", [
     lambda: resolver.read_secret_value("ns", "s", "KEY"),
     lambda: resolver.read_secret_data("ns", "s"),
-    lambda: alert._read_webhook("ns", {"name": "s"}),
 ])
 def test_unreadable_secret_is_retried(monkeypatch: pytest.MonkeyPatch, read: Any) -> None:
     _secret(monkeypatch, status=404)
@@ -125,13 +123,6 @@ def test_api_key_sources(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resolver.resolve_api_key({"apiKeySecretRef": {"name": "s"}}, "ns") == "from-secret"
     ref = {"apiKeySecretRef": {"name": "s", "key": "alt"}}
     assert resolver.resolve_api_key(ref, "ns") == "from-alt"
-
-
-def test_slack_webhook_secret(monkeypatch: pytest.MonkeyPatch) -> None:
-    _secret(monkeypatch, {"SLACK_WEBHOOK_URL": "https://hook\n"})
-    assert alert._read_webhook("ns", {"name": "s"}) == "https://hook"
-    with pytest.raises(kopf.PermanentError, match="missing key other"):
-        alert._read_webhook("ns", {"name": "s", "key": "other"})
 
 
 # ---------- registry login from a pull secret ----------

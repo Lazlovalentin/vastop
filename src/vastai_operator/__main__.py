@@ -6,7 +6,11 @@ import logging
 
 import kopf
 
-from . import handlers  # noqa: F401 — import for handler registration side effects
+from . import (
+    handlers,  # noqa: F401 — import for handler registration side effects
+    leadership,
+    metrics,
+)
 
 
 def main() -> int:
@@ -14,6 +18,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    metrics.serve_or_warn(is_leader=leadership.is_active)
     kopf.run(standalone=True, clusterwide=True)
     return 0
 

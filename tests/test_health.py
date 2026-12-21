@@ -172,6 +172,7 @@ async def test_probe_health_marks_healthy(
 
     monkeypatch.setattr(instance, "probe", _ok)
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec={"healthCheck": {"port": 8080, "path": "/healthz"}},
         status=_running_status(),
         patch=patch_obj,
@@ -198,6 +199,7 @@ async def test_probe_health_needs_threshold_failures_to_flip(
     # Failure 1 and 2: counter grows, workerHealthy untouched.
     p1 = _Patch()
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec=spec, status=_running_status(), patch=p1,
         namespace="default", logger=logging.getLogger("t"),
     )
@@ -206,6 +208,7 @@ async def test_probe_health_needs_threshold_failures_to_flip(
 
     p2 = _Patch()
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec=spec,
         status=_running_status(healthFailureCount=1, workerHealthy=True),
         patch=p2,
@@ -218,6 +221,7 @@ async def test_probe_health_needs_threshold_failures_to_flip(
     # Failure 3: flips to unhealthy.
     p3 = _Patch()
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec=spec,
         status=_running_status(healthFailureCount=2, workerHealthy=True),
         patch=p3,
@@ -239,6 +243,7 @@ async def test_probe_health_respects_initial_delay(
     monkeypatch.setattr(instance, "probe", _boom)
     just_launched = dt.datetime.now(dt.UTC).isoformat()
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec={"healthCheck": {"port": 8080, "initialDelaySeconds": 120}},
         status=_running_status(lastLaunchTime=just_launched),
         patch=patch_obj,
@@ -258,6 +263,7 @@ async def test_probe_health_skips_when_not_running(
 
     monkeypatch.setattr(instance, "probe", _boom)
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec={"healthCheck": {"port": 8080}},
         status=_running_status(phase="Stopped"),
         patch=patch_obj,
@@ -285,6 +291,7 @@ async def test_probe_health_throttles_within_interval(
     recent = (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)).isoformat()
     p1 = _Patch()
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec=spec, status=_running_status(lastHealthProbeTime=recent), patch=p1,
         namespace="default", logger=logging.getLogger("t"),
     )
@@ -295,6 +302,7 @@ async def test_probe_health_throttles_within_interval(
     stale = (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=25)).isoformat()
     p2 = _Patch()
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec=spec, status=_running_status(lastHealthProbeTime=stale), patch=p2,
         namespace="default", logger=logging.getLogger("t"),
     )
@@ -313,11 +321,13 @@ async def test_probe_health_noop_without_healthcheck_or_instance(
     monkeypatch.setattr(instance, "probe", _boom)
     # No healthCheck in spec.
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec={}, status=_running_status(), patch=patch_obj,
         namespace="default", logger=logging.getLogger("t"),
     )
     # healthCheck set but instance not launched yet.
     await instance.probe_health(
+        name="inst", uid="uid-inst",
         spec={"healthCheck": {"port": 8080}}, status={}, patch=patch_obj,
         namespace="default", logger=logging.getLogger("t"),
     )
@@ -477,50 +487,3 @@ async def test_recreate_destroys_old_instance_first(
     assert new_id == 999
     assert obj["status"].get("workerHealthy") is None
     assert obj["status"]["healthFailureCount"] == 0
-
-
-# ---------- Slack payload: logo + worker styles ----------
-
-
-def test_slack_payload_uses_vast_logo() -> None:
-    from vastai_operator import slack
-
-    payload = slack.render_payload(
-        slack.AlertContext(
-            event="WorkerUnhealthy",
-            instance="i",
-            namespace="ns",
-            instance_id=1,
-            public_ip=None,
-            phase="Running",
-        )
-    )
-    attachment = payload["attachments"][0]
-    assert attachment["color"] == "#e01e5a"
-    header = attachment["blocks"][0]
-    assert header["type"] == "context"
-    image = header["elements"][0]
-    assert image["type"] == "image"
-    assert image["image_url"] == slack.VAST_LOGO_URL
-    assert image["alt_text"] == "Vast.ai"
-    assert ":robot_face:" not in str(payload)
-
-
-def test_slack_worker_event_styles() -> None:
-    from vastai_operator import slack
-
-    unhealthy = slack.render_payload(
-        slack.AlertContext(
-            event="WorkerUnhealthy", instance="i", namespace="ns",
-            instance_id=None, public_ip=None, phase=None,
-        )
-    )
-    healthy = slack.render_payload(
-        slack.AlertContext(
-            event="WorkerHealthy", instance="i", namespace="ns",
-            instance_id=None, public_ip=None, phase=None,
-        )
-    )
-    assert unhealthy["attachments"][0]["color"] == "#e01e5a"
-    assert healthy["attachments"][0]["color"] == "#36a64f"
-    assert ":face_with_thermometer:" in str(unhealthy)

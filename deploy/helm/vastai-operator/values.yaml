@@ -46,6 +46,29 @@ vastApiKey:
   # required: false mounts the key as optional so the pod starts without it.
   optional: true
 
+# Alerting. The operator serves Prometheus metrics on port 8080; Prometheus
+# evaluates the rules and sends alerts to Alertmanager. Both objects need the
+# CRDs of Prometheus Operator.
+metrics:
+  podMonitor:
+    enabled: false
+    # Labels your Prometheus selects, e.g. {release: kube-prometheus-stack}.
+    labels: {}
+    interval: 30s
+  prometheusRule:
+    enabled: false
+    labels: {}
+    # Severity per alert name, e.g. {VastInstanceStopped: critical}.
+    severity: {}
+    # Keep an alert up this long after the event, so that a problem the
+    # operator repaired between two scrapes is still reported.
+    eventHoldSeconds: 300
+    # Needs Prometheus 2.42 or later.
+    keepFiringFor: 5m
+    operatorDownFor: 5m
+    # Default: the runbooks in the GitHub repository.
+    runbookBaseUrl: ""
+
 serviceAccount:
   create: true
   name: ""                      # defaults to the fullname

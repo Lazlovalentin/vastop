@@ -11,10 +11,6 @@ spec:
     - RentalExpired
     - InstanceFailed
   actions:
-    notify: true
     recreate: true
-  slackWebhookSecretRef:
-    name: slack-webhook
   cooldownSeconds: 600
   pollIntervalSeconds: 30
-  customTitle: "*PyTorch Dev GPU*"

@@ -1,0 +1,66 @@
+{{- $metrics := .Values.metrics | default dict }}
+{{- $rule := $metrics.prometheusRule | default dict }}
+{{- if $rule.enabled }}
+{{- $severity := $rule.severity | default dict }}
+{{- $hold := $rule.eventHoldSeconds }}
+{{- $keep := $rule.keepFiringFor }}
+{{- $runbooks := $rule.runbookBaseUrl | default "https://github.com/Lazlovalentin/vastop/blob/main/docs/runbooks" }}
+{{- /* event, alert, default severity, summary, what the operator does or a person should do */}}
+{{- $alerts := list
+  (list "InstanceTerminated" "VastInstanceTerminated" "warning" "lost its Vast.ai rental" "Vast.ai no longer lists the rental, or no replacement could be launched yet.")
+  (list "RentalExpired" "VastRentalExpired" "warning" "rental expired" "The rental reached its end date and is gone.")
+  (list "InstanceFailed" "VastInstanceFailed" "critical" "failed" "The rental exists but its container cannot run.")
+  (list "InstanceStopped" "VastInstanceStopped" "warning" "is stopped" "The rental is paused, for example an outbid interruptible instance.")
+  (list "WorkerUnhealthy" "VastWorkerUnhealthy" "critical" "worker is unhealthy" "The rental runs but the worker health check keeps failing.")
+  (list "OperationBlocked" "VastOperationBlocked" "critical" "needs a person: launches are blocked" "Vast.ai has rentals for this VastInstance that the operator did not record. It launches nothing until they are removed.")
+}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "vastai-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "vastai-operator.labels" . | nindent 4 }}
+    {{- with $rule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: vastai-operator
+      rules:
+        # Each alert fires while its problem lasts. The second half of the
+        # expression catches a problem the operator repaired between two
+        # scrapes; keep_firing_for (Prometheus 2.42+) bridges an operator restart.
+        {{- range $alerts }}
+        {{- $event := index . 0 }}
+        {{- $alert := index . 1 }}
+        - alert: {{ $alert }}
+          expr: |
+            max by (namespace, vastinstance) (vastop_instance_problem{event={{ $event | quote }}}) == 1
+            or
+            max by (namespace, vastinstance) (
+              time() - vastop_instance_last_event_timestamp_seconds{event={{ $event | quote }}} < {{ $hold }}
+            )
+          keep_firing_for: {{ $keep }}
+          labels:
+            severity: {{ index $severity $alert | default (index . 2) }}
+          annotations:
+            summary: {{ printf "VastInstance {{ $labels.namespace }}/{{ $labels.vastinstance }} %s" (index . 3) | quote }}
+            description: >-
+              {{ index . 4 }}
+              {{`{{ with printf "vastop_instance_info{namespace=%q,vastinstance=%q}" $labels.namespace $labels.vastinstance | query }}`}}
+              {{`{{ with first . }}`}}Phase {{`{{ .Labels.phase }}{{ with .Labels.instance_id }}`}},
+              rental https://cloud.vast.ai/instances/?selected={{`{{ . }}{{ end }}{{ end }}{{ end }}`}}
+            runbook_url: {{ $runbooks }}/{{ $alert }}.md
+        {{- end }}
+        - alert: VastOperatorDown
+          expr: absent(vastop_leader{job="{{ .Release.Namespace }}/{{ include "vastai-operator.fullname" . }}"} == 1)
+          for: {{ $rule.operatorDownFor }}
+          labels:
+            severity: {{ index $severity "VastOperatorDown" | default "critical" }}
+            namespace: {{ .Release.Namespace }}
+          annotations:
+            summary: "No active vastai-operator"
+            description: "No operator replica reports itself active. Rentals keep running, but nothing is repaired, and other Vast alerts may resolve although their problem remains."
+            runbook_url: {{ $runbooks }}/VastOperatorDown.md
+{{- end }}

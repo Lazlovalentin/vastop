@@ -212,6 +212,12 @@ class Elector:
 
 
 _elector: Elector | None = None
+_started = False
+
+
+def is_active() -> bool:
+    """Whether this process is the working operator, not a waiting standby."""
+    return _started and (_elector is None or (_elector.fresh and not _elector.released))
 
 
 def guard() -> None:
@@ -232,12 +238,13 @@ def _renew_or_exit(elector: Elector) -> None:
 
 async def start(config: OperatorConfig = CONFIG) -> None:
     """Block until this process is the active operator."""
-    global _elector
+    global _elector, _started
     if not config.lease_namespace:
         logger.warning(
             "Leader election is off (no VAST_LEASE_NAMESPACE, not in a cluster): "
             "make sure no other operator works on these resources"
         )
+        _started = True
         return
     elector = Elector(
         k8s_client.CoordinationV1Api(),
@@ -252,6 +259,7 @@ async def start(config: OperatorConfig = CONFIG) -> None:
     while not await _try(elector):
         await asyncio.sleep(elector.retry_period)
     _elector = elector
+    _started = True
     threading.Thread(
         target=_renew_or_exit, args=(elector,), name="lease-renewal", daemon=True
     ).start()

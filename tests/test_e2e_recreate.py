@@ -161,17 +161,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> FakeVast:
     monkeypatch.setattr(alert, "VastClient", lambda api_key, owner_uid: FakeVastClient(vast))
     monkeypatch.setattr(order, "_client_for", lambda spec, ns: FakeVastClient(vast))
     monkeypatch.setattr(instance, "_client_for", lambda spec, ref: FakeVastClient(vast))
-    monkeypatch.setattr(alert, "_read_webhook", lambda ns, ref: "https://hooks/test")
-
-    sent: list[dict[str, Any]] = []
-
-    async def _capture(url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> None:
-        sent.append(payload)
-
-    monkeypatch.setattr(alert.slack, "send_payload", _capture)
 
     vast.k8s = store  # type: ignore[attr-defined]
-    vast.slack_sent = sent  # type: ignore[attr-defined]
 
     # Template is pre-synced (its own controller is out of scope here).
     store[("vasttemplates", "tmpl")] = {
@@ -204,9 +195,8 @@ def _seed_cr(
         "metadata": {"generation": 1, "resourceVersion": "1", "uid": "uid-inst"},
         "spec": {
             "instanceRef": {"name": "inst"},
-            "slackWebhookSecretRef": {"name": "hook"},
             "events": alert_events,
-            "actions": {"notify": True, "recreate": True},
+            "actions": {"recreate": True},
             "pollIntervalSeconds": 0,  # no throttling between test ticks
         },
         "status": {},
@@ -279,7 +269,6 @@ async def test_reclaimed_instance_is_recreated_on_new_cheapest_offer(world: Fake
     await _tick_alert(world)
     alert_cr = world.k8s[("vastalerts", "al")]  # type: ignore[attr-defined]
     assert alert_cr["status"]["lastObservedInstanceId"] == first_id
-    assert not world.slack_sent  # type: ignore[attr-defined]
 
     # Host reclaims the machine; that offer is gone from the market too.
     world.reclaim(first_id)
@@ -295,10 +284,9 @@ async def test_reclaimed_instance_is_recreated_on_new_cheapest_offer(world: Fake
     ord_cr = world.k8s[("vastorders", "ord")]  # type: ignore[attr-defined]
     assert ord_cr["status"]["cheapestOfferId"] == 102
 
-    # Alert tick: classifies InstanceTerminated, notifies, recreates on 102.
+    # Alert tick: classifies InstanceTerminated, recreates on 102.
     await _tick_alert(world)
     assert alert_cr["status"]["lastEvent"] == "InstanceTerminated"
-    assert alert_cr["status"]["notifyCount"] == 1
     assert alert_cr["status"]["recreateCount"] == 1
 
     second_id = inst_cr["status"]["instanceId"]
@@ -308,18 +296,12 @@ async def test_reclaimed_instance_is_recreated_on_new_cheapest_offer(world: Fake
     assert world.create_calls[1]["offer_id"] == 102
     assert second_id in world.instances
 
-    # Slack got exactly one message about the termination.
-    sent = world.slack_sent  # type: ignore[attr-defined]
-    assert len(sent) == 1
-    assert "InstanceTerminated" in str(sent[0])
-
     # Next instance sync converges back to Running.
     await _tick_instance(world)
     assert inst_cr["status"]["phase"] == "Running"
 
     # And the next alert tick stays quiet (new id observed, no new event).
     await _tick_alert(world)
-    assert alert_cr["status"]["notifyCount"] == 1
     assert alert_cr["status"]["recreateCount"] == 1
 
 
@@ -395,7 +377,6 @@ async def test_outbid_interruptible_recreated_with_on_demand_fallback(world: Fak
 
 
 async def test_reclaimed_with_empty_market_keeps_retrying(world: FakeVast) -> None:
-    import kopf
 
     _seed_cr(
         world,
@@ -500,7 +481,6 @@ async def test_rollover_launches_replacement_and_swaps_after_healthy(
     # Alert tick meanwhile: old id still observed, nothing fires.
     await _tick_alert(world)
     assert alert_cr["status"].get("lastEvent") is None
-    assert not world.slack_sent  # type: ignore[attr-defined]
 
     # Replacement passes health -> promote, destroy old.
     health["ok"] = True
@@ -513,74 +493,12 @@ async def test_rollover_launches_replacement_and_swaps_after_healthy(
     assert inst_cr["status"].get("rolloverInstanceId") is None
 
     # Alert observes the planned id swap (first_id -> replacement_id):
-    # InstanceTerminated must NOT fire, no Slack.
+    # InstanceTerminated must NOT fire.
     await _tick_alert(world)
     assert alert_cr["status"].get("lastEvent") is None
     assert alert_cr["status"]["lastObservedInstanceId"] == replacement_id
-    assert not world.slack_sent  # type: ignore[attr-defined]
 
     # Steady state holds.
     await _tick_instance(world)
     assert inst_cr["status"]["phase"] == "Running"
     assert inst_cr["status"]["instanceId"] == replacement_id
-
-
-# ---------- Slack outage ----------
-
-
-async def _slack_down(url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> None:
-    raise alert.slack.SlackError("Slack webhook returned 503")
-
-
-async def test_slack_outage_does_not_stop_the_recreate(
-    world: FakeVast, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _seed_cr(world, order_spec={"price": {"maxPerHour": 0.5}},
-             alert_events=["InstanceTerminated"])
-    world.add_offer("on-demand", offer_id=101, price=0.20)
-    await _tick_order(world)
-    await _create_instance_cr(world)
-    first = world.k8s[("vastinstances", "inst")]["status"]["instanceId"]  # type: ignore[attr-defined]
-    await _tick_instance(world)
-    await _tick_alert(world)
-
-    world.reclaim(first)
-    await _tick_instance(world)
-    monkeypatch.setattr(alert.slack, "send_payload", _slack_down)
-    with pytest.raises(kopf.TemporaryError, match="Slack"):
-        await _tick_alert(world)
-    status = world.k8s[("vastinstances", "inst")]["status"]  # type: ignore[attr-defined]
-    assert status["instanceId"] != first
-
-
-async def test_notification_is_retried_after_a_slack_outage(
-    world: FakeVast, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _seed_cr(world, order_spec={"price": {"maxPerHour": 0.5}},
-             alert_events=["InstanceTerminated"])
-    al = world.k8s[("vastalerts", "al")]  # type: ignore[attr-defined]
-    al["spec"]["actions"] = {"notify": True, "recreate": False}
-    world.add_offer("on-demand", offer_id=101, price=0.20)
-    await _tick_order(world)
-    await _create_instance_cr(world)
-    await _tick_instance(world)
-    await _tick_alert(world)
-    world.reclaim(world.k8s[("vastinstances", "inst")]["status"]["instanceId"])  # type: ignore[attr-defined]
-    await _tick_instance(world)
-
-    async def _tick_and_store() -> None:
-        """kopf stores the patch also when the timer raised."""
-        patch = _Patch()
-        try:
-            await alert.watch(spec=al["spec"], status=al["status"], patch=patch,
-                              namespace=NS, logger=logger)
-        finally:
-            _apply(al, patch)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(alert.slack, "send_payload", _slack_down)
-        with pytest.raises(kopf.TemporaryError):
-            await _tick_and_store()
-    assert not world.slack_sent  # type: ignore[attr-defined]
-    await _tick_and_store()
-    assert len(world.slack_sent) == 1  # type: ignore[attr-defined]

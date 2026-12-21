@@ -13,6 +13,7 @@ import kopf
 import pytest
 
 from vastai_operator.handlers import alert, instance
+from vastai_operator.problems import current_problems
 from vastai_operator.vast_client import VastAPIError, _is_not_found
 
 from .test_e2e_recreate import (  # noqa: F401  (world/_api_key_env are fixtures)
@@ -344,3 +345,68 @@ async def test_always_replaces_a_container_that_never_starts(world: FakeVast) ->
     await _tick_instance(world)
     assert first_id in world.destroyed
     assert len(world.create_calls) == 2
+
+
+# ---------- events for alerting ----------
+
+
+async def test_a_rental_replaced_in_one_tick_leaves_its_event(
+    world: FakeVast, kube_events: list[dict[str, Any]]  # noqa: F811
+) -> None:
+    _seed_cr(world, order_spec=ORDER, alert_events=[], instance_spec_extra=ALWAYS)
+    world.add_offer("on-demand", offer_id=1, price=0.2)
+    world.add_offer("on-demand", offer_id=2, price=0.3)
+    await _tick_order(world)
+    await _create_instance_cr(world)
+    await _tick_instance(world)
+    status = _inst(world)["status"]
+    first = status["instanceId"]
+    assert "lastEvents" not in status
+
+    world.reclaim(first)
+    await _tick_instance(world)
+    assert status["instanceId"] != first
+    assert current_problems(status) == set()  # nobody could see the loss any more
+    assert set(status["lastEvents"]) == {"InstanceTerminated"}
+    (event,) = kube_events
+    assert (event["type"], event["reason"]) == ("Warning", "InstanceTerminated")
+    assert event["message"] == f"Instance {first} not found on Vast.ai"
+    assert event["object"]["metadata"]["name"] == "inst"
+
+
+async def test_events_are_stamped_once_per_problem(
+    world: FakeVast,  # noqa: F811
+) -> None:
+    _seed_cr(world, order_spec=ORDER, alert_events=[])
+    world.add_offer("on-demand", offer_id=1, price=0.2)
+    await _tick_order(world)
+    await _create_instance_cr(world)
+    await _tick_instance(world)
+    status = _inst(world)["status"]
+
+    world.instances[status["instanceId"]]["status"] = "stopped"
+    await _tick_instance(world)
+    stamp = status["lastEvents"]["InstanceStopped"]
+    await _tick_instance(world)
+    assert status["lastEvents"] == {"InstanceStopped": stamp}
+    world.instances[status["instanceId"]]["status"] = "error"
+    await _tick_instance(world)
+    assert status["lastEvents"]["InstanceStopped"] == stamp
+    assert set(status["lastEvents"]) == {"InstanceStopped", "InstanceFailed"}
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "events"),
+    [
+        ({"workerHealthy": None}, {"workerHealthy": False}, {"WorkerUnhealthy"}),
+        ({"workerHealthy": False}, {"workerHealthy": True}, {"WorkerHealthy"}),
+        ({"workerHealthy": None}, {"workerHealthy": True}, set()),
+        ({}, {"operationBlocked": "rental 9"}, {"OperationBlocked"}),
+        ({"operationBlocked": "rental 9"}, {"operationBlocked": "rental 9"}, set()),
+    ],
+)
+def test_note_events(before: dict[str, Any], after: dict[str, Any], events: set[str]) -> None:
+    patch = _Patch()
+    patch.status.update(after)
+    instance._note_events({"phase": "Running", "instanceId": 1, **before}, patch, instance.Ref(NS, "inst", "u"))
+    assert set(patch.status.get("lastEvents") or {}) == events

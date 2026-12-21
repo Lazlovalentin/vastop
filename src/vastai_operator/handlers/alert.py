@@ -1,16 +1,19 @@
-"""Handlers for VastAlert — watch a VastInstance and react to lifecycle events.
+"""Handlers for VastAlert — watch a VastInstance and recreate its rental on events.
+
+Notifications are not sent from here: ``metrics.py`` exposes the state of every
+VastInstance and Prometheus alerts on it.
 
 The alert controller runs a periodic timer that:
   1. Reads the referenced VastInstance via the k8s API.
   2. Compares its current ``status.phase`` / ``status.instanceId`` to what we
      last observed (stored in ``VastAlert.status``).
   3. Classifies any change as one of the events from ``spec.events`` and, if
-     within cooldown, ignores it. Otherwise fires the configured actions.
+     within cooldown, defers it. Otherwise recreates the rental if
+     ``spec.actions.recreate`` is set, and keeps trying until that worked.
 """
 
 from __future__ import annotations
 
-import base64
 import datetime as dt
 import logging
 from typing import Any
@@ -18,9 +21,10 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import operations, slack
+from .. import operations
 from ..config import CONFIG
 from ..launcher import LaunchError, launch_instance, was_launched
+from ..problems import OPERATION_BLOCKED, RENTAL_EXPIRED, current_problems, lost_rental
 from ..resolver import resolve_api_key
 from ..timeutils import seconds_since
 from ..vast_client import VastAPIError, VastClient
@@ -28,13 +32,8 @@ from ..vast_client import VastAPIError, VastClient
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
 PLURAL = "vastalerts"
-OBSERVED_FIELDS = (
-    "lastObservedPhase",
-    "lastObservedInstanceId",
-    "lastObservedWorkerHealthy",
-    "lastObservedOperationBlocked",
-)
-NOTIFY_ONLY_EVENTS = {"WorkerHealthy", "OperationBlocked"}
+# WorkerHealthy is a recovery, OperationBlocked needs a person.
+NEVER_RECREATE = {"WorkerHealthy", OPERATION_BLOCKED}
 
 
 def _custom() -> k8s_client.CustomObjectsApi:
@@ -58,32 +57,16 @@ def _read_instance(namespace: str, name: str) -> dict[str, Any] | None:
         ) from exc
 
 
-def _read_webhook(namespace: str, ref: dict[str, Any]) -> str:
-    secret_name = ref["name"]
-    secret_key = ref.get("key", "SLACK_WEBHOOK_URL")
-    core = k8s_client.CoreV1Api()
-    try:
-        secret = core.read_namespaced_secret(name=secret_name, namespace=namespace)
-    except k8s_client.ApiException as exc:
-        raise kopf.TemporaryError(
-            f"Cannot read Slack secret {namespace}/{secret_name}: {exc}", delay=30
-        ) from exc
-    raw = (secret.data or {}).get(secret_key)
-    if not raw:
-        raise kopf.PermanentError(
-            f"Secret {namespace}/{secret_name} missing key {secret_key}"
-        )
-    return base64.b64decode(raw).decode("utf-8").strip()
-
-
 def _classify_failed_phase(
-    cur_message: str, last_phase: Any, enabled: set[str]
+    status: dict[str, Any], last_phase: Any, enabled: set[str]
 ) -> str | None:
     """Disambiguate a Failed phase into Terminated / RentalExpired / Failed."""
-    if "not found on vast.ai" in cur_message and "InstanceTerminated" in enabled:
-        return "InstanceTerminated"
-    if "rental" in cur_message and "RentalExpired" in enabled:
-        return "RentalExpired"
+    if "not found on vast.ai" in str(status.get("message") or "").lower():
+        if RENTAL_EXPIRED in enabled and lost_rental(status) == RENTAL_EXPIRED:
+            return RENTAL_EXPIRED
+        # An expired rental is gone too, for alerts that only ask for this.
+        if "InstanceTerminated" in enabled:
+            return "InstanceTerminated"
     if "InstanceFailed" in enabled and last_phase != "Failed":
         return "InstanceFailed"
     return None
@@ -120,18 +103,8 @@ def _classify_event(
     cur_phase = status.get("phase")
     cur_id = status.get("instanceId")
 
-    # First: it needs a person, and the other events can hide it for good.
-    if (
-        status.get("operationBlocked")
-        and not prev.get("lastObservedOperationBlocked")
-        and "OperationBlocked" in enabled
-    ):
-        return "OperationBlocked"
-
     if cur_phase == "Failed":
-        event = _classify_failed_phase(
-            (status.get("message") or "").lower(), last_phase, enabled
-        )
+        event = _classify_failed_phase(status, last_phase, enabled)
         if event:
             return event
 
@@ -143,7 +116,18 @@ def _classify_event(
     if last_id and not cur_id and "InstanceTerminated" in enabled:
         return "InstanceTerminated"
 
-    return _classify_worker_health(status, prev, enabled)
+    worker_event = _classify_worker_health(status, prev, enabled)
+    if worker_event:
+        return worker_event
+
+    # Last: it never recreates, so it must not hide an event that does.
+    if (
+        status.get("operationBlocked")
+        and not prev.get("lastObservedOperationBlocked")
+        and "OperationBlocked" in enabled
+    ):
+        return "OperationBlocked"
+    return None
 
 
 def _within_cooldown(
@@ -160,36 +144,6 @@ def _within_cooldown(
     except ValueError:
         return False
     return (dt.datetime.now(dt.UTC) - last_dt).total_seconds() < cooldown_seconds
-
-
-async def _do_notify(
-    *,
-    spec: dict[str, Any],
-    namespace: str,
-    event: str,
-    instance_name: str,
-    instance_obj: dict[str, Any] | None,
-    logger: logging.Logger,
-) -> None:
-    webhook = _read_webhook(namespace, spec["slackWebhookSecretRef"])
-    status = (instance_obj or {}).get("status") or {}
-    ctx = slack.AlertContext(
-        event=event,
-        instance=instance_name,
-        namespace=namespace,
-        instance_id=status.get("instanceId"),
-        public_ip=status.get("publicIp"),
-        phase=status.get("phase"),
-        cluster=spec.get("clusterName"),
-        custom_title=spec.get("customTitle"),
-        custom_summary_template=spec.get("customSummaryTemplate"),
-    )
-    payload = slack.render_payload(ctx)
-    try:
-        await slack.send_payload(webhook, payload)
-        logger.info("Slack notify ok for event %s on %s", event, instance_name)
-    except slack.SlackError as exc:
-        raise kopf.TemporaryError(f"Slack send failed: {exc}", delay=60) from exc
 
 
 async def _do_recreate(
@@ -285,7 +239,6 @@ async def on_create(
     **_: Any,
 ) -> None:
     patch.status["phase"] = "Watching"
-    patch.status["notifyCount"] = 0
     patch.status["recreateCount"] = 0
 
 
@@ -316,12 +269,17 @@ async def watch(
     instance_status = (instance_obj or {}).get("status") or {}
 
     enabled = set(spec.get("events") or ["InstanceTerminated", "RentalExpired"])
-    event = _classify_event(enabled, status, instance_obj)
+    recreate = bool((spec.get("actions") or {}).get("recreate", False))
+    pending = status.get("pendingRecreate")
+    retry = bool(pending and recreate and _still_broken(instance_status))
+    event = pending if retry else _classify_event(enabled, status, instance_obj)
 
     patch.status["lastObservedAt"] = dt.datetime.now(dt.UTC).isoformat()
+    if pending and not retry:
+        patch.status["pendingRecreate"] = None
 
     cooldown = int(spec.get("cooldownSeconds", 300))
-    if event is not None and _within_cooldown(status, cooldown, event):
+    if event is not None and not retry and _within_cooldown(status, cooldown, event):
         # Deferred, not dropped: the observed state is left as it was, so the
         # same transition is still a transition on the first tick after the
         # cooldown. Recording it here would consume the edge and the event
@@ -338,76 +296,39 @@ async def watch(
         patch.status["phase"] = "Watching"
         return
 
-    await _fire_actions(
-        spec=spec,
-        status=status,
-        patch=patch,
-        event=event,
-        instance_name=instance_name,
-        instance_obj=instance_obj,
-        namespace=namespace,
-        logger=logger,
-    )
-
-
-async def _fire_actions(
-    *,
-    spec: dict[str, Any],
-    status: dict[str, Any],
-    patch: kopf.Patch,
-    event: str,
-    instance_name: str,
-    instance_obj: dict[str, Any] | None,
-    namespace: str,
-    logger: logging.Logger,
-) -> None:
-    """Run the configured notify / recreate actions for a fired event."""
-    actions = spec.get("actions") or {}
-    now_iso = dt.datetime.now(dt.UTC).isoformat()
     patch.status["phase"] = "Triggered"
     patch.status["lastEvent"] = event
-    patch.status["lastEventTime"] = now_iso
+    patch.status["lastEventTime"] = patch.status["lastObservedAt"]
     patch.status["message"] = f"Fired {event} for instance {instance_name}"
 
-    notify_error: Exception | None = None
-    if bool(actions.get("notify", True)):
-        try:
-            await _do_notify(
-                spec=spec,
-                namespace=namespace,
-                event=event,
-                instance_name=instance_name,
-                instance_obj=instance_obj,
-                logger=logger,
-            )
-        except (kopf.TemporaryError, kopf.PermanentError) as exc:
-            notify_error = exc  # a broken Slack must not keep the worker down
-        else:
-            patch.status["lastNotifyTime"] = now_iso
-            patch.status["notifyCount"] = int(status.get("notifyCount") or 0) + 1
-
-    # Every subscribed event is recreate-eligible except the WorkerHealthy
-    # recovery signal and OperationBlocked, which needs a person. Notably
-    # InstanceStopped: Vast.ai PAUSES outbid interruptible instances instead of
-    # destroying them, so spot keepalive alerts rely on recreate firing for
-    # Stopped.
-    if bool(actions.get("recreate", False)) and event not in NOTIFY_ONLY_EVENTS:
+    # Notably InstanceStopped is eligible: Vast.ai PAUSES outbid interruptible
+    # instances instead of destroying them, so spot keepalive alerts rely on it.
+    if not recreate or event in NEVER_RECREATE:
+        return
+    # Kept until the recreate went through. The observed state above is stored
+    # also when it fails, and the failed attempt may already have changed the
+    # phase, so the event itself would not be seen again.
+    patch.status["pendingRecreate"] = event
+    if instance_status.get("operation") or instance_status.get("operationBlocked"):
+        patch.status["message"] = f"{event}: recreate waits for an unsettled launch"
+        return
+    try:
         new_id = await _do_recreate(
             namespace=namespace,
             instance_name=instance_name,
             instance_obj=instance_obj,
             logger=logger,
         )
-        if new_id is not None:
-            patch.status["lastRecreateTime"] = now_iso
-            patch.status["recreateCount"] = int(status.get("recreateCount") or 0) + 1
-            patch.status["lastObservedInstanceId"] = new_id
+    except (kopf.TemporaryError, kopf.PermanentError) as exc:
+        patch.status["message"] = f"{event}: recreate failed: {exc}"
+        # Always temporary: a permanent error would stop this timer for good.
+        raise kopf.TemporaryError(str(exc), delay=getattr(exc, "delay", None) or 60) from exc
+    patch.status["pendingRecreate"] = None
+    if new_id is not None:
+        patch.status["lastRecreateTime"] = patch.status["lastObservedAt"]
+        patch.status["recreateCount"] = int(status.get("recreateCount") or 0) + 1
+        patch.status["lastObservedInstanceId"] = new_id
 
-    if notify_error is not None:
-        # Forget what was observed, so the next tick sees the same transition
-        # and notifies again. Always temporary: a permanent error would stop
-        # this timer for good.
-        for key in (*OBSERVED_FIELDS, "lastEventTime"):
-            patch.status.pop(key, None)
-        patch.status["message"] = f"{event}: notification failed: {notify_error}"
-        raise kopf.TemporaryError(str(notify_error), delay=60) from notify_error
+
+def _still_broken(instance_status: dict[str, Any]) -> bool:
+    return bool(current_problems(instance_status) - {OPERATION_BLOCKED})

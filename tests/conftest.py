@@ -83,3 +83,13 @@ sys.modules.pop("vastai_operator.vast_client", None)
 def stub_sdk() -> StubVastAI:
     """Return the StubVastAI class so tests can mutate canned responses if needed."""
     return StubVastAI()
+
+
+@pytest.fixture(autouse=True)
+def kube_events(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Kubernetes Events posted by handlers; kopf only posts inside a handler."""
+    import kopf
+
+    posted: list[dict[str, Any]] = []
+    monkeypatch.setattr(kopf, "event", lambda obj, **kw: posted.append({"object": obj, **kw}))
+    return posted

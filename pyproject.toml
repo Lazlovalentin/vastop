@@ -16,6 +16,7 @@ dependencies = [
     "vastai>=1.11",
     "pydantic>=2.14",
     "httpx>=0.28",
+    "prometheus-client>=0.22",
 ]
 
 [project.optional-dependencies]

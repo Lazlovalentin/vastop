@@ -9,16 +9,19 @@ from typing import Any
 import kopf
 import pytest
 
-from vastai_operator import config, handlers, leadership
+from vastai_operator import config, handlers, leadership, metrics
 
 
 def test_entry_point_runs_kopf_clusterwide(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
     monkeypatch.setattr(kopf, "run", lambda **kw: seen.update(kw))
+    monkeypatch.setattr(metrics, "serve", lambda **kw: seen.update(kw))
     with pytest.raises(SystemExit) as exit_info:
         runpy.run_module("vastai_operator", run_name="__main__")
     assert exit_info.value.code == 0
-    assert seen == {"standalone": True, "clusterwide": True}
+    assert seen == {
+        "standalone": True, "clusterwide": True, "is_leader": leadership.is_active,
+    }
 
 
 @pytest.mark.parametrize("in_cluster", [True, False])

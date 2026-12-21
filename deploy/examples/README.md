@@ -4,7 +4,7 @@ Numbered manifests demonstrating each CRD and common usage patterns.
 
 | File | What it shows |
 |------|---------------|
-| `01-secrets.yaml` | Vast.ai API key + Slack webhook secrets (placeholders). |
+| `01-secrets.yaml` | Vast.ai API key secret (placeholder). |
 | `02-template-ubuntu.yaml` | Minimal SSH-only Ubuntu template. |
 | `03-template-pytorch.yaml` | PyTorch + Jupyter Lab template (env, onstart). |
 | `08-template-llm-inference.yaml` | vLLM OpenAI-compatible inference server. |
@@ -17,10 +17,9 @@ Numbered manifests demonstrating each CRD and common usage patterns.
 | `06-instance.yaml` | Default Instance (auto-recreate on Template + ref change). |
 | `13-instance-no-recreate.yaml` | Pinned Instance (no recreate — production). |
 | `14-instance-interruptible.yaml` | Spot Instance referencing the spot Order. |
-| `07-alert.yaml` | Slack alert on terminate/expired/failed. |
-| `15-alert-auto-recreate.yaml` | Spot keepalive — alert + recreate. |
-| `16-alert-notify-only.yaml` | Production-style alert (notify only, long cooldown). |
-| `17-instance-healthcheck.yaml` | Worker HTTP health probe + WorkerUnhealthy alert with recreate. |
+| `07-alert.yaml` | Recreate the rental on terminated/expired/failed. |
+| `15-alert-auto-recreate.yaml` | Spot keepalive — recreate a paused or lost interruptible rental. |
+| `17-instance-healthcheck.yaml` | Worker HTTP health probe + recreate on WorkerUnhealthy. |
 | `18-instance-rollover.yaml` | Graceful pre-expiry rollover — launch + health-gate replacement before the rental ends. |
 | `19-template-healthcheck-ports.yaml` | Template that EXPOSEs a port (`spec.ports`) so health probing maps an external port. |
 | `20-template-private-registry.yaml` | Private-registry pull via `imageLogin` + `private: true`. |
@@ -54,7 +53,7 @@ CRDs and the operator must already be installed (`deploy/crds/`,
    stores the hash in `.status`) and Order `phase=Ready`.
 5. Apply an Instance — its `templateRef.name` + `orderRef.name` must match the
    ones above, in the same namespace.
-6. Optionally apply an Alert pointing at the Instance.
+6. Optionally apply a VastAlert pointing at the Instance to have it recreated. Notifications come from Prometheus (chart value `metrics`), not from VastAlert.
 
 ```bash
 kubectl get vasttemplates,vastorders,vastinstances,vastalerts -n default
@@ -90,4 +89,4 @@ Set `spec.recreateOnTemplateUpdate: false` on the Instance to opt out
 Deleting a `VastInstance` destroys the Vast.ai instance.
 Deleting a `VastTemplate` deletes the Vast.ai template (by numeric id).
 Deleting a `VastOrder` only removes the k8s object — no Vast.ai-side state.
-Deleting a `VastAlert` stops watching.
+Deleting a `VastAlert` stops the recreates.

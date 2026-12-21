@@ -1,0 +1,78 @@
+"""Which alertable problem a VastInstance has right now, read from its status.
+
+Level-based on purpose: the answer depends only on the current object, so a
+problem stays reported until it is gone, across operator restarts.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any
+
+from .launcher import was_launched
+
+INSTANCE_TERMINATED = "InstanceTerminated"
+RENTAL_EXPIRED = "RentalExpired"
+INSTANCE_FAILED = "InstanceFailed"
+INSTANCE_STOPPED = "InstanceStopped"
+WORKER_UNHEALTHY = "WorkerUnhealthy"
+OPERATION_BLOCKED = "OperationBlocked"
+
+PROBLEMS = (
+    INSTANCE_TERMINATED,
+    RENTAL_EXPIRED,
+    INSTANCE_FAILED,
+    INSTANCE_STOPPED,
+    WORKER_UNHEALTHY,
+    OPERATION_BLOCKED,
+)
+
+# Vast.ai may drop a rental shortly before its end date.
+EXPIRY_TOLERANCE = dt.timedelta(minutes=5)
+
+
+def parse_time(value: Any) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
+
+
+def lost_rental(status: dict[str, Any]) -> str:
+    """Why a rental that Vast.ai no longer lists is gone: its term or its host.
+
+    Compares with the moment the loss was seen, so the answer does not change
+    when the end date passes later.
+    """
+    end = parse_time(status.get("rentalEndTime"))
+    if end is None:
+        return INSTANCE_TERMINATED
+    seen = parse_time(status.get("phaseTransitionTime")) or dt.datetime.now(dt.UTC)
+    return RENTAL_EXPIRED if seen >= end - EXPIRY_TOLERANCE else INSTANCE_TERMINATED
+
+
+def current_problems(status: dict[str, Any]) -> set[str]:
+    """The rental has at most one problem; a blocked operation comes on top."""
+    problems = {OPERATION_BLOCKED} if status.get("operationBlocked") else set()
+    rental = _rental_problem(status)
+    if rental:
+        problems.add(rental)
+    return problems
+
+
+def _rental_problem(status: dict[str, Any]) -> str | None:
+    phase = status.get("phase")
+    if phase == "Failed":
+        gone = "not found on vast.ai" in str(status.get("message") or "").lower()
+        return lost_rental(status) if gone else INSTANCE_FAILED
+    if phase == "Stopped":
+        return INSTANCE_STOPPED
+    if not status.get("instanceId"):
+        # The old rental is gone and its replacement could not be launched yet.
+        # An observed rental (ObserveOnly) never has an instanceId.
+        pending = was_launched(status) and not status.get("observedInstanceId")
+        return INSTANCE_TERMINATED if pending else None
+    if status.get("workerHealthy") is False:
+        return WORKER_UNHEALTHY
+    return None

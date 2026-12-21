@@ -35,6 +35,9 @@ spec:
         - name: operator
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: metrics
+              containerPort: 8080
           env:
             - name: VAST_LEASE_NAME
               value: {{ include "vastai-operator.fullname" . | quote }}

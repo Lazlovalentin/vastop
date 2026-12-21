@@ -447,3 +447,27 @@ async def test_start_waits_until_the_api_answers_and_stop_releases(
     assert api.lease.spec.holder_identity
     await leadership.stop()
     assert not api.lease.spec.holder_identity
+
+
+def test_only_the_lease_holder_is_active(
+    api: LeaseApi, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(leadership, "_elector", None)
+    monkeypatch.setattr(leadership, "_started", False)
+    assert not leadership.is_active()  # a standby still waits in start()
+    monkeypatch.setattr(leadership, "_started", True)
+    assert leadership.is_active()  # leader election is off
+
+    holder = _elector(api, clock, "a")
+    assert holder.try_acquire()
+    monkeypatch.setattr(leadership, "_elector", holder)
+    assert leadership.is_active()
+    clock.now += holder.renew_deadline
+    assert not leadership.is_active()
+
+
+async def test_operator_without_a_lease_is_active(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(leadership, "_elector", None)
+    monkeypatch.setattr(leadership, "_started", False)
+    await leadership.start(dataclasses.replace(CONFIG, lease_namespace=""))
+    assert leadership.is_active()

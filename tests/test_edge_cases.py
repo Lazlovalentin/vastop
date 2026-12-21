@@ -335,24 +335,6 @@ async def test_destroy_instance_swallows_404() -> None:
     await client.destroy_instance(123)
 
 
-# ---------- Slack render ----------
-
-
-def test_render_with_all_none_tokens() -> None:
-    from vastai_operator import slack
-
-    out = slack.render(
-        "ev={event} inst={instance} ns={namespace} id={instanceId} ip={publicIp} ph={phase}",
-        event="X",
-        instance=None,
-        namespace=None,
-        instanceId=None,
-        publicIp=None,
-        phase=None,
-    )
-    assert out == "ev=X inst= ns= id= ip= ph="
-
-
 # ---------- Template drift recreate ----------
 
 
@@ -492,28 +474,3 @@ async def test_sync_status_triggers_recreate_on_drift(
     assert len(launches) == 1
     assert patch_obj.status["instanceId"] == 222
     assert patch_obj.status["phase"] == "Creating"
-
-
-# ---------- Slack send ----------
-
-
-async def test_slack_send_succeeds_on_200(monkeypatch: pytest.MonkeyPatch) -> None:
-    import httpx
-
-    from vastai_operator import slack
-
-    class _Resp:
-        status_code = 200
-        text = "ok"
-
-    class _Client:
-        def __init__(self, *a: Any, **k: Any) -> None: ...
-        async def __aenter__(self) -> "_Client":  # noqa: UP037
-            return self
-        async def __aexit__(self, *a: Any) -> None: ...
-        async def post(self, url: str, json: dict[str, Any]) -> _Resp:
-            assert json == {"text": "hi"}
-            return _Resp()
-
-    monkeypatch.setattr(httpx, "AsyncClient", _Client)
-    await slack.send("https://x", slack.SlackMessage(text="hi"))

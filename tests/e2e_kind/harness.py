@@ -132,6 +132,7 @@ class Cluster:
         extra_env: dict[str, str] | None = None,
         api_key_secret: str | None = None,
         config: dict[str, Any] | None = None,
+        metrics: dict[str, Any] | None = None,
     ) -> None:
         """helm upgrade --install, replacing CRDs first like Flux CreateReplace.
 
@@ -160,6 +161,7 @@ class Cluster:
                 else {"create": True, "value": "fake-e2e-key"}
             ),
             "extraEnv": [{"name": k, "value": v} for k, v in env.items()],
+            **({"metrics": metrics} if metrics else {}),
         }
         path = Path(os.environ.get("TMPDIR", "/tmp")) / "vastop-e2e-values.json"
         path.write_text(json.dumps(values))
@@ -240,9 +242,18 @@ class Cluster:
 
     @contextlib.contextmanager
     def fake_admin(self) -> Iterator[FakeAdmin]:
+        with self.port_forward("svc/fakevast", 8080) as base:
+            admin = FakeAdmin(base)
+            wait_until(admin.ping, timeout=30, what="fakevast port-forward")
+            yield admin
+
+    @contextlib.contextmanager
+    def port_forward(
+        self, target: str, port: int, namespace: str = NAMESPACE
+    ) -> Iterator[str]:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+            local = s.getsockname()[1]
         proc = subprocess.Popen(
             [
                 "kubectl",
@@ -250,17 +261,15 @@ class Cluster:
                 self.context,
                 "port-forward",
                 "-n",
-                NAMESPACE,
-                "svc/fakevast",
-                f"{port}:8080",
+                namespace,
+                target,
+                f"{local}:{port}",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        admin = FakeAdmin(f"http://127.0.0.1:{port}")
         try:
-            wait_until(admin.ping, timeout=30, what="fakevast port-forward")
-            yield admin
+            yield f"http://127.0.0.1:{local}"
         finally:
             proc.terminate()
             proc.wait(timeout=10)

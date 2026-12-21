@@ -7,8 +7,41 @@ Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade
 
 ## Unreleased
 
+**Breaking: Slack support is removed.** Alerts now go through Prometheus and
+Alertmanager. Read
+[docs/migrate-slack-to-alertmanager.md](docs/migrate-slack-to-alertmanager.md)
+before upgrading: CRDs and VastAlert manifests must change together, and a
+rollback needs a backup of the VastAlerts.
+
+### Removed
+
+- VastAlert `slackWebhookSecretRef`, `customTitle`, `customSummaryTemplate`,
+  `clusterName`, `actions.notify`, `status.notifyCount`,
+  `status.lastNotifyTime`. A VastAlert now only recreates rentals.
+
+### Added
+
+- Metrics on port 8080 (`/metrics`), and chart values `metrics.podMonitor` and
+  `metrics.prometheusRule` (both off by default). Alerts:
+  `VastInstanceTerminated`, `VastRentalExpired`, `VastInstanceFailed`,
+  `VastInstanceStopped`, `VastWorkerUnhealthy`, `VastOperationBlocked`,
+  `VastOperatorDown`. They cover every VastInstance and resolve when the
+  problem is gone. Runbooks: [docs/runbooks](docs/runbooks).
+- `VastInstance.status.lastEvents`, and a Kubernetes Event for each of them.
 - Chart: `rbac.secretNamespaces` limits the Secrets the operator can read to the
   listed namespaces. Default unchanged (cluster-wide `get`).
+
+### Changed
+
+- Deleting a VastInstance no longer raises an alert.
+
+### Fixed
+
+- A VastAlert recreate that failed after `InstanceStopped` or
+  `WorkerUnhealthy` was never tried again. It is now retried until it works or
+  the instance has recovered.
+- `RentalExpired` never fired. A rental that is gone at its end date is now
+  reported as expired.
 
 ## 0.6.0
 

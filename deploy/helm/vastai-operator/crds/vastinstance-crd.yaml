@@ -288,6 +288,12 @@ spec:
                 lastLaunchTime:
                   type: string
                   format: date-time
+                lastEvents:
+                  type: object
+                  description: When each alertable event last happened.
+                  additionalProperties:
+                    type: string
+                    format: date-time
                 workerHealthy:
                   type: boolean
                   nullable: true

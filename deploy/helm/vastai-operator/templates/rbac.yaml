@@ -19,8 +19,8 @@ rules:
     resources: [namespaces]
     verbs: [list, watch, get]
   {{- if not .Values.rbac.secretNamespaces }}
-  # The operator only reads individual API-key / Slack-webhook secrets by name
-  # (resolver.resolve_api_key, alert._read_webhook). Least privilege: `get`
+  # The operator only reads individual secrets by name, such as API keys
+  # (resolver.read_secret_value). Least privilege: `get`
   # only — never list/watch, so it cannot enumerate secrets cluster-wide.
   # Cluster scope is required because CRs (and their secrets) live in any
   # namespace under clusterwide reconciliation.

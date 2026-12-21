@@ -14,6 +14,7 @@ from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
 from ..launcher import LaunchError, LaunchResult, launch_instance, was_launched
 from ..operations import Journal, OperationBlocked, OperationPending, Ref
+from ..problems import OPERATION_BLOCKED, WORKER_UNHEALTHY, current_problems
 from ..resolver import fetch_template, resolve_api_key
 from ..timeutils import seconds_since
 from ..vast_client import InstanceState, NotOwnedError, VastAPIError, VastClient
@@ -478,9 +479,11 @@ async def _sync(
 ) -> None:
     if operations.observe_only(spec):
         await _observe(spec, status, patch, _client_for(spec, ref))
+        _note_events(status, patch, ref)
         return
     if not await _may_launch(spec, status, patch, ref, logger):
         await _sync_without_launching(spec, status, patch, ref, logger)
+        _note_events(status, patch, ref)
         return
 
     instance_id = status.get("instanceId")
@@ -509,6 +512,7 @@ async def _sync(
         await _rental_gone(spec, status, patch, restart, client, ref, logger)
         return
     phase = _mirror_state(spec, status, patch, state)
+    _note_events(status, patch, ref)
 
     # An in-flight rollover already has a replacement on the way; let it finish
     # rather than destroying the rental it is about to take over from.
@@ -730,6 +734,7 @@ async def _rental_gone(
         return
     _set_phase(status, patch, "Failed")
     patch.status["message"] = f"Instance {status['instanceId']} not found on Vast.ai"
+    _note_events(status, patch, ref)
     if restart.enabled:
         await _restart(
             spec, status, patch, restart, ref, logger,
@@ -772,6 +777,41 @@ def _set_phase(status: dict[str, Any], patch: kopf.Patch, phase: str) -> None:
     patch.status["phase"] = phase
     if status.get("phase") != phase or not status.get("phaseTransitionTime"):
         patch.status["phaseTransitionTime"] = dt.datetime.now(dt.UTC).isoformat()
+
+
+def _note_events(status: dict[str, Any], patch: kopf.Patch, ref: Ref) -> None:
+    """Store when a problem began, for alerting, and post a Kubernetes Event.
+
+    Call it before repairing anything: a repair in the same tick hides the
+    problem from every later reader of the status.
+    """
+    now = {**status, **patch.status}
+    before, after = current_problems(status), current_problems(now)
+    events = sorted(after - before)
+    if WORKER_UNHEALTHY in before and now.get("workerHealthy"):
+        events.append("WorkerHealthy")
+    if not events:
+        return
+    stamp = dt.datetime.now(dt.UTC).isoformat()
+    patch.status["lastEvents"] = {
+        **(status.get("lastEvents") or {}),
+        **dict.fromkeys(events, stamp),
+    }
+    target: Any = {
+        "apiVersion": f"{GROUP}/{VERSION}",
+        "kind": "VastInstance",
+        "metadata": {"namespace": ref.namespace, "name": ref.name, "uid": ref.uid},
+    }
+    for event in events:
+        detail = now.get("workerHealthMessage" if event.startswith("Worker") else "message")
+        if event == OPERATION_BLOCKED:
+            detail = now.get("operationBlocked")
+        kopf.event(
+            target,
+            type="Normal" if event == "WorkerHealthy" else "Warning",
+            reason=event,
+            message=str(detail),
+        )
 
 
 def _restart_reason(
@@ -1221,6 +1261,8 @@ async def probe_health(
     status: dict[str, Any],
     patch: kopf.Patch,
     namespace: str,
+    name: str,
+    uid: str,
     logger: logging.Logger,
     **_: Any,
 ) -> None:
@@ -1234,13 +1276,14 @@ async def probe_health(
     hc = HealthCheckConfig.from_spec(spec)
     if hc is None or not (status.get("instanceId") or status.get("observedInstanceId")):
         return
-    await _probe_worker(hc, status, patch, logger)
+    await _probe_worker(hc, status, patch, Ref(namespace, name, uid), logger)
 
 
 async def _probe_worker(
     hc: HealthCheckConfig,
     status: dict[str, Any],
     patch: kopf.Patch,
+    ref: Ref,
     logger: logging.Logger,
 ) -> None:
     """Probe the worker's health endpoint and settle the verdict.
@@ -1277,6 +1320,7 @@ async def _probe_worker(
         patch.status["workerHealthy"] = True
         patch.status["healthFailureCount"] = 0
         patch.status["workerHealthMessage"] = detail
+        _note_events(status, patch, ref)
         return
 
     failures = int(status.get("healthFailureCount") or 0) + 1
@@ -1287,3 +1331,4 @@ async def _probe_worker(
         logger.warning(
             "Worker unhealthy on %s (%d consecutive failures): %s", url, failures, detail
         )
+        _note_events(status, patch, ref)

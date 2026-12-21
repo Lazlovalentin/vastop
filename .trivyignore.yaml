@@ -18,8 +18,8 @@ misconfigurations:
     paths:
       - "deploy/rbac.yaml"
     statement: >-
-      The operator reads individual API-key and Slack-webhook Secrets by name
-      (resolver.resolve_api_key, alert._read_webhook). Under --all-namespaces
+      The operator reads individual Secrets by name, such as API keys
+      (resolver.read_secret_value). Under --all-namespaces
       those Secrets live in any namespace, so cluster-scoped read is required.
       Already narrowed to least privilege: verbs are `get` only (no list/watch),
       so it cannot enumerate Secrets cluster-wide.

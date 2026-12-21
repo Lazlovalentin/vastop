@@ -1,0 +1,31 @@
+# kube-prometheus-stack reduced to Prometheus Operator, Prometheus and
+# Alertmanager, with short intervals so the e2e suite finishes quickly.
+grafana: {enabled: false}
+kubeStateMetrics: {enabled: false}
+nodeExporter: {enabled: false}
+defaultRules: {create: false}
+kubeApiServer: {enabled: false}
+kubelet: {enabled: false}
+kubeControllerManager: {enabled: false}
+coreDns: {enabled: false}
+kubeEtcd: {enabled: false}
+kubeScheduler: {enabled: false}
+kubeProxy: {enabled: false}
+prometheus:
+  prometheusSpec:
+    evaluationInterval: 3s
+alertmanager:
+  config:
+    route:
+      receiver: recorder
+      group_by: [alertname, namespace, vastinstance]
+      group_wait: 1s
+      group_interval: 3s
+      repeat_interval: 1h
+      routes: []
+    receivers:
+      - name: recorder
+        webhook_configs:
+          - url: http://alert-recorder.vastop-e2e.svc:8080/
+            send_resolved: true
+    inhibit_rules: []

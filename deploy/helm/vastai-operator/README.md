@@ -60,7 +60,24 @@ kubectl apply -f deploy/crds/
 | `vastApiKey.existingSecret` | `""` | Reference a pre-existing Secret. |
 | `serviceAccount.create` | `true` | |
 | `rbac.create` | `true` | Cluster-scoped (cross-namespace Secrets + CRs). |
+| `metrics.podMonitor.enabled` / `.labels` | `false` / `{}` | Scrape the operator; needs Prometheus Operator. |
+| `metrics.prometheusRule.enabled` / `.labels` | `false` / `{}` | Alert rules for Alertmanager. |
+| `metrics.prometheusRule.severity` | `{}` | Severity per alert name. |
 | `createNamespace` | `false` | Prefer `--create-namespace`. |
+
+## Alerts
+
+With Prometheus Operator in the cluster:
+
+```yaml
+metrics:
+  podMonitor: {enabled: true, labels: {release: kube-prometheus-stack}}
+  prometheusRule: {enabled: true, labels: {release: kube-prometheus-stack}}
+```
+
+Use the labels your Prometheus selects, otherwise it ignores both objects. The
+alerts carry `alertname`, `severity`, `namespace` and `vastinstance`; route them
+in Alertmanager. What each alert means: [docs/runbooks](../../../docs/runbooks).
 
 The operator watches **all namespaces** (the entrypoint hard-codes kopf
 `clusterwide=True`), which is why the RBAC is a ClusterRole with `get` on

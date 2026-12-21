@@ -484,7 +484,7 @@ def test_blocked_operation_fires_one_alert() -> None:
     assert alert._classify_event(enabled, {}, current) == "OperationBlocked"
     seen = {"lastObservedOperationBlocked": True, "lastObservedInstanceId": 1}
     assert alert._classify_event(enabled, seen, current) is None
-    assert "OperationBlocked" in alert.NOTIFY_ONLY_EVENTS
+    assert "OperationBlocked" in alert.NEVER_RECREATE
 
 
 @pytest.mark.parametrize("extra", [{"operation": {"id": "x"}}, {"operationBlocked": "x"}])
@@ -796,12 +796,12 @@ async def test_surplus_rental_stops_a_replacement_before_the_destroy(world: Worl
     assert world.status["instanceId"] == serving
 
 
-def test_blocked_event_is_not_hidden_by_a_termination() -> None:
+def test_blocked_event_does_not_hide_one_that_recreates() -> None:
     events = {"InstanceTerminated", "OperationBlocked"}
     gone = {"phase": "Failed", "message": "Instance 5 not found on Vast.ai", "instanceId": 5}
     before = {"lastObservedPhase": "Running", "lastObservedInstanceId": 5}
     blocked = {"status": {**gone, "operationBlocked": "x"}}
-    assert alert._classify_event(events, before, blocked) == "OperationBlocked"
+    assert alert._classify_event(events, before, blocked) == "InstanceTerminated"
 
 
 async def test_delete_waits_until_the_rental_is_gone_from_the_account(
@@ -1061,7 +1061,7 @@ async def test_probe_result_of_a_replaced_worker_is_dropped(
     monkeypatch.setattr(instance, "probe", _probe)
     patch = _Patch()
     await instance.probe_health(
-        spec={"healthCheck": {"port": 80}}, status=status, patch=patch, namespace=NS,
+        name="inst", uid="uid-inst", spec={"healthCheck": {"port": 80}}, status=status, patch=patch, namespace=NS,
         logger=logger)
     assert patch.status == {}
 
@@ -1111,7 +1111,7 @@ async def test_alert_cannot_read_the_instance(
 async def test_new_alert_starts_with_zero_counters() -> None:
     patch = _Patch()
     await alert.on_create(patch=patch)
-    assert patch.status == {"phase": "Watching", "notifyCount": 0, "recreateCount": 0}
+    assert patch.status == {"phase": "Watching", "recreateCount": 0}
 
 
 # ---------- template policy at launch ----------

@@ -26,7 +26,7 @@ spec:
           properties:
             spec:
               type: object
-              required: [instanceRef, slackWebhookSecretRef]
+              required: [instanceRef]
               properties:
                 instanceRef:
                   type: object
@@ -38,9 +38,11 @@ spec:
                 events:
                   type: array
                   description: |
-                    Which events trigger this alert. WorkerUnhealthy /
-                    WorkerHealthy require spec.healthCheck on the watched
-                    VastInstance (they react to status.workerHealthy flips).
+                    Which events trigger the recreate. WorkerUnhealthy requires
+                    spec.healthCheck on the watched VastInstance. WorkerHealthy
+                    and OperationBlocked are recorded in the status but never
+                    recreate. Notifications do not depend on this list: they
+                    come from Prometheus for every VastInstance.
                   items:
                     type: string
                     enum:
@@ -55,38 +57,15 @@ spec:
                 actions:
                   type: object
                   properties:
-                    notify:
-                      type: boolean
-                      default: true
                     recreate:
                       type: boolean
                       default: false
                       description: |
                         Relaunch the instance from the same Template+Order on
-                        any subscribed event except WorkerHealthy. Destroys
+                        any subscribed event except WorkerHealthy and
+                        OperationBlocked. Retries until it worked. Destroys
                         the old rental first if it still exists (paused
                         bid instance, unhealthy worker).
-                slackWebhookSecretRef:
-                  type: object
-                  required: [name]
-                  description: Secret containing the Slack incoming-webhook URL.
-                  properties:
-                    name:
-                      type: string
-                    key:
-                      type: string
-                      default: SLACK_WEBHOOK_URL
-                customTitle:
-                  type: string
-                  description: |
-                    Optional override of the bold title at the top of the Slack message.
-                    Default: "*VastAI Operator*" next to the Vast.ai logo image.
-                customSummaryTemplate:
-                  type: string
-                  description: |
-                    Optional override for the summary line. Supports tokens
-                    {event}, {instance}, {namespace}, {instanceId}, {publicIp}, {phase}.
-                    Default: icon + bold event + instance pointer.
                 cooldownSeconds:
                   type: integer
                   minimum: 0
@@ -108,14 +87,13 @@ spec:
                 lastEventTime:
                   type: string
                   format: date-time
-                lastNotifyTime:
-                  type: string
-                  format: date-time
                 lastRecreateTime:
                   type: string
                   format: date-time
-                notifyCount:
-                  type: integer
+                pendingRecreate:
+                  type: string
+                  nullable: true
+                  description: Event whose recreate has not succeeded yet.
                 recreateCount:
                   type: integer
                 lastObservedInstanceId:
@@ -139,9 +117,6 @@ spec:
         - name: LastEvent
           type: string
           jsonPath: .status.lastEvent
-        - name: Notifications
-          type: integer
-          jsonPath: .status.notifyCount
         - name: Recreates
           type: integer
           jsonPath: .status.recreateCount

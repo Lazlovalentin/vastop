@@ -1,0 +1,24 @@
+{{- $metrics := .Values.metrics | default dict }}
+{{- $monitor := $metrics.podMonitor | default dict }}
+{{- if $monitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "vastai-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "vastai-operator.labels" . | nindent 4 }}
+    {{- with $monitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "vastai-operator.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $monitor.interval }}
+      # Keep the VastInstance's own `namespace` label.
+      honorLabels: true
+{{- end }}

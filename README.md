@@ -55,6 +55,13 @@ kubectl apply -f deploy/examples/vastinstance-example.yaml
 kubectl get vastinstances -w
 ```
 
+## Alerts
+
+The operator serves Prometheus metrics; the chart can install a `PodMonitor` and
+alert rules for Alertmanager. See the
+[chart README](deploy/helm/vastai-operator/README.md#alerts) and
+[runbooks](docs/runbooks).
+
 ## Local development
 
 ```bash

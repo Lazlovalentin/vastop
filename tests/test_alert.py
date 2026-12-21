@@ -1,4 +1,4 @@
-"""Tests for VastAlert event classification, cooldown, Slack notify, recreate."""
+"""Tests for VastAlert event classification, cooldown and recreate."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import datetime as dt
 import logging
 from typing import Any
 
+import kopf
 import pytest
 
 from tests.fake_k8s import FakeK8s
@@ -47,21 +48,34 @@ def test_classify_no_event_for_first_observation() -> None:
     assert event is None
 
 
-def test_classify_rental_expired_via_status_message() -> None:
+@pytest.mark.parametrize(
+    ("enabled", "end", "expected"),
+    [
+        ({"RentalExpired", "InstanceTerminated"}, "2026-01-01T00:00:00+00:00", "RentalExpired"),
+        ({"RentalExpired", "InstanceTerminated"}, "2026-01-09T00:00:00+00:00", "InstanceTerminated"),
+        ({"InstanceTerminated"}, "2026-01-01T00:00:00+00:00", "InstanceTerminated"),
+        ({"RentalExpired"}, "2026-01-09T00:00:00+00:00", None),
+    ],
+)
+def test_classify_lost_rental_by_its_end_date(
+    enabled: set[str], end: str, expected: str | None
+) -> None:
     from vastai_operator.handlers.alert import _classify_event
 
     event = _classify_event(
-        {"RentalExpired", "InstanceTerminated"},
+        enabled,
         prev={"lastObservedPhase": "Running", "lastObservedInstanceId": 5},
         current_instance={
             "status": {
                 "phase": "Failed",
                 "instanceId": 5,
-                "message": "Vast status: rental period ended",
+                "message": "Instance 5 not found on Vast.ai",
+                "phaseTransitionTime": "2026-01-01T00:01:00+00:00",
+                "rentalEndTime": end,
             }
         },
     )
-    assert event == "RentalExpired"
+    assert event == expected
 
 
 def test_classify_instance_failed_only_on_transition() -> None:
@@ -130,77 +144,6 @@ def test_cooldown_zero_disables() -> None:
     )
 
 
-# ---------- Notify path ----------
-
-
-async def test_notify_sends_rich_payload(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vastai_operator.handlers import alert
-
-    sent: list[tuple[str, dict[str, Any]]] = []
-
-    async def _fake_send_payload(webhook_url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> None:
-        sent.append((webhook_url, payload))
-
-    monkeypatch.setattr(alert.slack, "send_payload", _fake_send_payload)
-    monkeypatch.setattr(alert, "_read_webhook", lambda ns, ref: "https://hooks/test")
-
-    await alert._do_notify(
-        spec={"slackWebhookSecretRef": {"name": "x"}},
-        namespace="default",
-        event="InstanceTerminated",
-        instance_name="vinst-1",
-        instance_obj={"status": {"publicIp": "1.2.3.4", "instanceId": 99, "phase": "Failed"}},
-        logger=logging.getLogger("test"),
-    )
-    assert len(sent) == 1
-    url, payload = sent[0]
-    assert url == "https://hooks/test"
-    assert payload["attachments"][0]["color"] == "#e01e5a"  # red for terminated
-    blocks = payload["attachments"][0]["blocks"]
-    types = [b["type"] for b in blocks]
-    assert "section" in types and "context" in types and "actions" in types
-    # Action button targets the Vast.ai cloud UI
-    actions = next(b for b in blocks if b["type"] == "actions")
-    assert actions["elements"][0]["url"].endswith("selected=99")
-
-
-async def test_notify_uses_custom_title_and_summary(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vastai_operator.handlers import alert
-
-    captured: dict[str, Any] = {}
-
-    async def _fake_send_payload(webhook_url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> None:
-        captured.update(payload)
-
-    monkeypatch.setattr(alert.slack, "send_payload", _fake_send_payload)
-    monkeypatch.setattr(alert, "_read_webhook", lambda ns, ref: "https://hooks/test")
-
-    await alert._do_notify(
-        spec={
-            "slackWebhookSecretRef": {"name": "x"},
-            "customTitle": ":fire: *Custom Title*",
-            "customSummaryTemplate": "ev={event} inst={instance}",
-        },
-        namespace="default",
-        event="RentalExpired",
-        instance_name="vinst-1",
-        instance_obj={"status": {"phase": "Failed", "instanceId": 7}},
-        logger=logging.getLogger("test"),
-    )
-    blocks = captured["attachments"][0]["blocks"]
-    section_texts = [b["text"]["text"] for b in blocks if b["type"] == "section"]
-    # Custom title lives in the logo context block (first block).
-    title_texts = [
-        el["text"]
-        for b in blocks
-        if b["type"] == "context"
-        for el in b["elements"]
-        if el["type"] == "mrkdwn"
-    ]
-    assert ":fire: *Custom Title*" in title_texts
-    assert "ev=RentalExpired inst=vinst-1" in section_texts
-
-
 # ---------- Recreate path ----------
 
 
@@ -250,42 +193,102 @@ async def test_recreate_skips_when_instance_missing(monkeypatch: pytest.MonkeyPa
     assert result is None
 
 
-# ---------- Slack module ----------
+# ---------- A failed recreate is not forgotten ----------
 
 
-def test_render_uses_default_when_template_empty() -> None:
-    from vastai_operator import slack
+class _Watched:
+    """Ticks a VastAlert the way kopf does: the patch is stored after errors too."""
 
-    out = slack.render(None, event="X", instance="i", namespace="n", instanceId=1, publicIp=None, phase="P")
-    assert "VastInstance" in out
-    assert "*X*" in out
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, status: dict[str, Any]) -> None:
+        from vastai_operator.handlers import alert
+
+        self.alert = alert
+        self.instance = {"metadata": {"uid": "u"}, "spec": {}, "status": status}
+        self.spec: dict[str, Any] = {
+            "instanceRef": {"name": "i"}, "events": ["InstanceStopped", "OperationBlocked"],
+            "pollIntervalSeconds": 0, "actions": {"recreate": True},
+        }
+        self.status: dict[str, Any] = {"lastObservedPhase": "Running", "lastObservedInstanceId": 7}
+        self.outcomes: list[Any] = []
+        self.calls = 0
+        monkeypatch.setattr(alert, "_read_instance", lambda ns, name: self.instance)
+        monkeypatch.setattr(alert, "_do_recreate", self._recreate)
+
+    async def _recreate(self, **_: Any) -> int | None:
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def tick(self) -> None:
+        patch = _Patch()
+        try:
+            await self.alert.watch(
+                spec=self.spec, status=self.status, patch=patch, namespace="d",
+                logger=logging.getLogger("test"),
+            )
+        finally:
+            self.status.update(patch.status)
 
 
-def test_render_handles_missing_token_gracefully() -> None:
-    from vastai_operator import slack
+@pytest.mark.parametrize("error", [kopf.TemporaryError("no offers"), kopf.PermanentError("no key")])
+async def test_failed_recreate_is_retried_until_it_works(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7})
+    watched.outcomes = [error, 8]
+    with pytest.raises(kopf.TemporaryError):
+        await watched.tick()
+    assert "recreate failed" in watched.status["message"]
+    # The old rental was destroyed before the launch failed: another phase now.
+    watched.instance["status"] = {
+        "phase": "Failed", "instanceId": 7, "message": "Instance 7 not found on Vast.ai",
+    }
+    await watched.tick()  # inside the cooldown of the event
+    assert watched.calls == 2
+    assert watched.status["recreateCount"] == 1
+    assert watched.status["pendingRecreate"] is None
 
-    out = slack.render("hello {missing}", event="X")
-    # Missing keys cause fallback to raw template
-    assert out == "hello {missing}"
+
+async def test_pending_recreate_is_dropped_when_the_instance_recovered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7})
+    watched.outcomes = [kopf.TemporaryError("no offers")]
+    with pytest.raises(kopf.TemporaryError):
+        await watched.tick()
+    watched.instance["status"] = {"phase": "Running", "instanceId": 7}
+    await watched.tick()
+    assert watched.calls == 1
+    assert watched.status["pendingRecreate"] is None
+    assert watched.status["phase"] == "Watching"
 
 
-async def test_slack_send_raises_on_non_2xx(monkeypatch: pytest.MonkeyPatch) -> None:
-    import httpx
+async def test_recreate_waits_until_the_block_is_lifted(monkeypatch: pytest.MonkeyPatch) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7, "operationBlocked": "x"})
+    watched.outcomes = [8]
+    await watched.tick()
+    await watched.tick()
+    assert watched.calls == 0
+    watched.instance["status"].pop("operationBlocked")
+    await watched.tick()
+    assert watched.calls == 1
 
-    from vastai_operator import slack
 
-    class _Resp:
-        status_code = 500
-        text = "boom"
+async def test_without_recreate_the_event_is_only_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7})
+    watched.spec["actions"] = {}
+    await watched.tick()
+    assert watched.calls == 0
+    assert watched.status["lastEvent"] == "InstanceStopped"
+    assert "pendingRecreate" not in watched.status
 
-    class _Client:
-        def __init__(self, *a: Any, **k: Any) -> None: ...
-        async def __aenter__(self) -> _Client:
-            return self
-        async def __aexit__(self, *a: Any) -> None: ...
-        async def post(self, url: str, json: dict[str, Any]) -> _Resp:
-            return _Resp()
 
-    monkeypatch.setattr(httpx, "AsyncClient", _Client)
-    with pytest.raises(slack.SlackError):
-        await slack.send("https://x", slack.SlackMessage(text="hi"))
+async def test_event_inside_the_cooldown_is_deferred(monkeypatch: pytest.MonkeyPatch) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7})
+    now = dt.datetime.now(dt.UTC).isoformat()
+    watched.status.update(lastEvent="InstanceStopped", lastEventTime=now)
+    await watched.tick()
+    assert watched.calls == 0
+    assert watched.status["lastObservedPhase"] == "Running"

@@ -1,5 +1,5 @@
-# Instance whose worker exposes an HTTP health endpoint, plus an alert that
-# fires when the worker stops answering (and recreates the rental).
+# Instance whose worker exposes an HTTP health endpoint, plus a
+# VastAlert that recreates the rental when the worker stops answering.
 #
 # The template must EXPOSE the health port (spec.ports) so Vast.ai maps it to
 # an external port; the operator probes publicIp:externalPort every sync cycle
@@ -35,10 +35,6 @@ spec:
   events:
     - InstanceTerminated
     - WorkerUnhealthy
-    - WorkerHealthy   # recovery notification
   actions:
-    notify: true
     recreate: true    # WorkerUnhealthy destroys the stuck rental and relaunches
-  slackWebhookSecretRef:
-    name: slack-webhook
   cooldownSeconds: 600

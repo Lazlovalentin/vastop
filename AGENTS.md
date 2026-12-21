@@ -78,15 +78,15 @@ cloud:
   Running when `requireHealthy: false`/no `healthCheck`). Zero-downtime
   handoff; the failure paths (terminated/stopped/unhealthy) stay with
   VastAlert recreate.
-- **`VastAlert`** — *watcher + action policy*. Its controller polls the
-  referenced VastInstance's status, classifies transitions
-  (InstanceTerminated, RentalExpired, InstanceFailed, InstanceStopped, plus
-  WorkerUnhealthy/WorkerHealthy driven by `status.workerHealthy` flips), and
-  on a fire optionally (a) POSTs to a Slack incoming webhook and
-  (b) recreates the instance by calling the shared `launch_instance` helper
-  and patching the VastInstance status directly. The recreate path destroys
-  the old Vast.ai rental first if it still exists (matters for
-  WorkerUnhealthy, where the rental is alive but the worker is dead).
+- **`VastAlert`** — *recreate policy*. Its controller polls the referenced
+  VastInstance's status, classifies transitions (InstanceTerminated,
+  RentalExpired, InstanceFailed, InstanceStopped, WorkerUnhealthy) and, with
+  `actions.recreate`, recreates the rental through the shared
+  `launch_instance` helper, patching the VastInstance status directly. The old
+  Vast.ai rental is destroyed first if it still exists (matters for
+  WorkerUnhealthy, where the rental is alive but the worker is dead). It sends
+  no notifications: those come from Prometheus metrics (`metrics.py`) through
+  Alertmanager, for every VastInstance.
 - **`VastEnvVar`** — *account-level Vast.ai environment variable* (Vast.ai
   calls these "secrets", REST path `/secrets/`). One CR = one key/value entry
   on the **account**, injected into every instance launched on it. The
@@ -287,17 +287,19 @@ required before changing behavior:
       `CustomObjectsApi`, calls `_classify_event` to detect a transition vs
       the last observed phase/instanceId, and respects `cooldownSeconds` so
       the same event does not fire twice in quick succession.
-    - On fire: `_do_notify` reads the Slack webhook from the configured
-      Secret and POSTs via `slack.send`; `_do_recreate` first destroys the
-      old Vast.ai rental if `status.instanceId` still points at one, then
-      calls `launch_instance` and patches the VastInstance status with the
-      new instanceId so the regular Instance controller picks up from there.
+    - On fire with `actions.recreate`: `_do_recreate` first destroys the old
+      Vast.ai rental if `status.instanceId` still points at one, then calls
+      `launch_instance` and patches the VastInstance status with the new
+      instanceId so the regular Instance controller picks up from there.
+    - `status.pendingRecreate` holds the event until its recreate went through.
+      It is retried on every tick while the instance still has a problem,
+      ignoring the cooldown, and waits while a launch is unsettled or blocked.
     - Worker events: the watch timer records
       `lastObservedWorkerHealthy`; `_classify_event` fires `WorkerUnhealthy`
       on a `*→false` flip and `WorkerHealthy` on a `false→true` recovery.
       `null` (never probed) never fires either.
-    - Recreate eligibility: every subscribed event except the
-      `WorkerHealthy` recovery signal. `InstanceStopped` matters here —
+    - Recreate eligibility: every subscribed event except those in
+      `NEVER_RECREATE` (`WorkerHealthy`, `OperationBlocked`). `InstanceStopped` matters here —
       Vast.ai *pauses* outbid interruptible instances (phase Stopped, rental
       still exists), so spot keepalive = events `[InstanceStopped, …]` +
       `actions.recreate: true`; the recreate path destroys the paused rental
@@ -368,14 +370,17 @@ required before changing behavior:
     until the spec changes; inherited account env → `Invalid` until the env
     var is gone (the verify timer re-checks).
 
-5c. **`slack.py`** — minimal incoming-webhook client. `SlackMessage`
-    dataclass + `send()` (httpx POST) + `render(template, **tokens)` that
-    falls back to a default message if the template is missing or rejects
-    a token. The rich `render_payload` puts the Vast.ai logo
-    (`VAST_LOGO_URL = https://vast.ai/apple-touch-icon.png`) as a Block Kit
-    image element in the title context block — incoming webhooks ignore
-    `icon_url`/`username` overrides, so an in-message image is the only way
-    to brand the message. `customTitle` replaces the text next to the logo.
+5c. **`metrics.py`** + **`problems.py`** — alerting. `current_problems(status)`
+    says which problems a VastInstance has *now*. `metrics.serve` starts a
+    `/metrics` thread on port 8080 before kopf runs and lists VastInstances
+    during each scrape: `vastop_instance_problem`, `vastop_instance_info`,
+    `vastop_leader`, and `vastop_instance_last_event_timestamp_seconds` from
+    `VastInstance.status.lastEvents`. Only the active replica
+    (`leadership.is_active`) reports instances. The rules live in the chart
+    (`templates/prometheusrule.yaml`), one runbook per alert in
+    `docs/runbooks/`. `_note_events` in `handlers/instance.py` stamps
+    `lastEvents` and posts a Kubernetes Event (`kopf.event`; kopf no longer
+    posts log messages as Events by itself).
 
 5d. **`health.py`** — kopf-free worker health probing. `HealthCheckConfig`
     parses `VastInstance.spec.healthCheck` (port/path/scheme/timeouts/
@@ -491,6 +496,10 @@ and is set directly by the handler.
   machine, BlueGreen template change, destroys only what it created and
   asserts pre-existing rentals are untouched). Rebuild + `kind load` the
   images before running.
+- `tests/e2e_kind/test_alertmanager.py` installs kube-prometheus-stack and a
+  webhook receiver: alerts must arrive and resolve. Use a kind cluster of its
+  own. `tests/test_prometheus_rules.py` renders the chart and runs `promtool`
+  (skipped when `helm` or `promtool` is missing).
 - `tests/fixtures/offers_rtx5090_anonymized.json` holds 53 real RTX 5090
   offers with ids/hosts/machines remapped and no IPs; placement tests run
   on it.
@@ -563,19 +572,23 @@ and is set directly by the handler.
   Terminated/RentalExpired (instance already gone), the unhealthy-worker
   path destroys the still-running instance before relaunching. If you add
   recreate-eligible events, check whether the old rental needs destroying.
-- **Slack logo is a hotlink.** `VAST_LOGO_URL` points at
-  `vast.ai/apple-touch-icon.png`; if Vast.ai moves it, messages render with
-  a broken image but still deliver. Incoming webhooks ignore `icon_url`, so
-  there is no webhook-level fallback.
+- **Call `_note_events` before repairing.** A self-heal can replace a lost
+  rental within one tick. Neither a scrape nor a later handler then sees the
+  problem; only the time in `status.lastEvents` makes the alert fire.
+- **A new problem touches several places**: `problems.py`, the list in
+  `prometheusrule.yaml`, a runbook, and for recreate the enum in both CRD
+  copies. `tests/test_prometheus_rules.py` checks the first three.
+- **A failed API read must fail the scrape.** Returning no instances instead
+  would resolve every alert. `VastOperatorDown` covers the failed scrape.
 - **Tests must not import `vastai_operator.vast_client` before conftest
   runs.** If you reorganize into subpackages, double-check load order; the
   current module-level stub in conftest depends on conftest running before
   test collection.
-- **VastAlert event classification is purely heuristic** —
-  `_classify_event` distinguishes RentalExpired from InstanceTerminated by
-  string-matching `status.message` for "rental". If you change the message
-  written by `handlers/instance.py:sync_status`, the alert classifier needs
-  to be updated in lockstep or rental-expiry detection silently breaks.
+- **A lost rental is recognised by its message.** `problems.py` and
+  `_classify_event` look for "not found on Vast.ai" in `status.message`,
+  written by `handlers/instance.py`; change them together. It counts as
+  `RentalExpired` when `status.rentalEndTime` had been reached when the loss
+  was seen (`lost_rental`), else as `InstanceTerminated`.
 - **A planned id swap must not fire InstanceTerminated.** `_classify_event`
   fires `InstanceTerminated` only when the id is *lost* (`last_id` set,
   current id falsy), NOT on a change `last_id → new valid id`. Rollover,
@@ -630,7 +643,6 @@ These have been exercised end-to-end against a real Vast.ai account.
 | **Instance references missing Template** | `fetch_template` raises `TemporaryError(delay=30)` (404 from k8s API). Instance phase stays `Resolving`. Log message: `Handler 'on_create' failed temporarily: VastTemplate {ns}/{name} not found`. Kopf retries indefinitely. |
 | **Order with impossible `maxPricePerHour` (e.g. $0.0001)** | Vast.ai returns 0 offers. Status: `phase=NoMatch`, `matchCount=0`, `cheapestOfferId=null`. No exception. Downstream Instances using this Order get `TemporaryError` from `fetch_order_pick`. |
 | **VastAlert created with `instanceRef` that points at a non-existent Instance** | `_read_instance` returns `None`. Classifier sees `last_id=None` (first observation), returns no event. Alert stays in `Watching` with `notifyCount=0`. Does NOT fire `InstanceTerminated` — that only fires after at least one observation of a real Instance. |
-| **Full lifecycle: Instance launched → user `kubectl delete` → Alert fires Slack** | Sequence: (1) Instance reaches Running, Alert observes `lastObservedInstanceId=<id>`. (2) User deletes VastInstance; `on_delete` calls `destroy_instance` on Vast.ai. (3) Next Alert poll: `_read_instance` returns `None`, classifier sees prev_id=N + current=None → returns `InstanceTerminated`. (4) `_do_notify` POSTs to Slack webhook → 200 OK. notifyCount=1, phase=Triggered. |
 | **VastTemplate spec change → Instance auto-recreates** | Sequence: (1) VastInstance Running with `resolvedTemplate=tmpl@1`. (2) `kubectl patch vasttemplate ... '{"spec":{"diskGB":20}}'` bumps generation to 2. (3) Within one `sync_interval_seconds` cycle (default 60s), `_check_template_drift` returns true. (4) Operator log: `VastTemplate drift detected (was tmpl@1); destroying instance N and recreating`. (5) New Vast.ai instance launched with new spec. Verified ~46s from patch to relaunch. |
 | **Worker health probing against a real instance** (2026-06-12) | Image `valentynandreishyn/vast-healthcheck-test:latest` (source: `deploy/healthcheck-test/`) launched on the cheapest verified offer (GTX 1070 Ti, $0.048/hr, `runtype=args`). Vast.ai mapped the EXPOSEd port: `ports: {"8080/tcp": [{"HostPort": "50708"}]}` — exactly the shape `InstanceState._parse_ports` expects. External probe of `publicIp:50708/healthz` returned 503 during the 2-min warm-up, then 200 at ~130s uptime. Full operator probe path validated end-to-end. Instance destroyed after (~$0.005 total). |
 | **Interruptible (bid) search via `OfferFilters`** (2026-06-12) | `search_offers(type="bid")` with `gpu_name in [RTX_3090,RTX_4090] gpu_ram>=20 dph_total<=0.25` returned 59 offers with `min_bid` populated (cheapest: $0.0147/hr, min_bid $0.0133). Impossible bid search (B200 ≤ $0.01) returns 0 offers — the fallback branch triggers as designed. Live *launch* of a bid instance not yet exercised (see TODO). |
@@ -730,7 +742,7 @@ These have been exercised end-to-end against a real Vast.ai account.
   never write.
 - The wrapped `VastAPIError` message contains the raw URL with the API key
   appended as a query param. Do not log it unredacted — strip
-  `?api_key=...` before forwarding messages to Slack or events.
+  `?api_key=...` before it reaches a log, a status or an Event.
 - **SDK strips template registry credentials.** `sdk.create_template` keeps
   only `login.split(" ")[0]` as `docker_login_repo`; user/pass never reach the
   API, so private-registry templates registered through it cannot pull.
@@ -771,12 +783,10 @@ These have been exercised end-to-end against a real Vast.ai account.
   `price.maxPerHour` is, `effectiveBidPerHour` is null and launch places no
   bid (SDK `price=None`). Add a handler-side `PermanentError` or CRD CEL
   validation requiring one of the two.
-- **WorkerUnhealthy full loop against a live cluster.** Unit-tested +
-  probe path live-verified, but the complete chain (operator running in
-  kind → real instance goes unhealthy → Alert fires Slack → recreate
-  destroys old rental and relaunches) hasn't been run end-to-end. Needs a
-  real Slack webhook secret. Also visually confirm the Vast.ai-logo context
-  block renders in Slack (only mock-tested).
+- **WorkerUnhealthy recreate against real Vast.ai.** Alert delivery and
+  resolve run end-to-end in kind against fakevast
+  (`tests/e2e_kind/test_alertmanager.py`); the recreate of an unhealthy worker
+  has not been run with a real rental.
 - **Pre-upgrade instances lack `status.lastLaunchTime`**, so
   `healthCheck.initialDelaySeconds` is skipped for them and probing starts
   immediately. Harmless (threshold still applies) but worth backfilling on

@@ -31,6 +31,9 @@ spec:
         - name: operator
           image: vastai-operator:dev
           imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 8080
           args: []
           env:
             - name: VAST_LEASE_NAMESPACE
