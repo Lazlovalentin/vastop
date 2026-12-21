@@ -116,6 +116,19 @@ def test_upgrade_from_039_keeps_rental_and_status(cluster: Cluster, fake: FakeAd
     assert spec["restartPolicy"] == "Never"
 
 
+# docs/migrate-slack-to-alertmanager.md: the fields to remove from a VastAlert.
+REMOVED_ALERT_FIELDS = (
+    "slackWebhookSecretRef", "customTitle", "customSummaryTemplate", "clusterName",
+)
+
+
+def _migrate_alert(doc: dict) -> dict:
+    spec = {k: v for k, v in doc["spec"].items() if k not in REMOVED_ALERT_FIELDS}
+    if "actions" in spec:
+        spec["actions"] = {k: v for k, v in spec["actions"].items() if k != "notify"}
+    return {**doc, "spec": spec}
+
+
 def test_old_and_new_examples_validate_against_new_crds(cluster: Cluster) -> None:
     docs = []
     for path in sorted((ROOT / "deploy" / "examples").glob("*.yaml")):
@@ -135,7 +148,10 @@ def test_old_and_new_examples_validate_against_new_crds(cluster: Cluster) -> Non
             text=True,
             check=True,
         ).stdout
-        docs += [(f"v0.3.9/{name}", d) for d in yaml.safe_load_all(text) if d]
+        docs += [
+            (f"v0.3.9/{name}", _migrate_alert(d) if d.get("kind") == "VastAlert" else d)
+            for d in yaml.safe_load_all(text) if d
+        ]
 
     failures = []
     for name, doc in docs:
