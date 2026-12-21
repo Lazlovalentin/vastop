@@ -31,6 +31,7 @@ _EVENT_STYLE: dict[str, tuple[str, str]] = {
     "RentalExpired":      ("#eca538", ":hourglass_flowing_sand:"),
     "InstanceStopped":    ("#eca538", ":pause_button:"),
     "WorkerUnhealthy":    ("#e01e5a", ":face_with_thermometer:"),
+    "OperationBlocked":   ("#e01e5a", ":no_entry:"),
     "WorkerHealthy":      ("#36a64f", ":white_check_mark:"),
 }
 _DEFAULT_STYLE: tuple[str, str] = ("#36a64f", ":information_source:")
@@ -142,8 +143,12 @@ def _safe_format(template: str, **tokens: Any) -> str:
 async def send_payload(webhook_url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> None:
     if not webhook_url:
         raise SlackError("Slack webhook URL is empty")
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(webhook_url, json=payload)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(webhook_url, json=payload)
+    except httpx.HTTPError as exc:
+        # Only the type: the message can contain the webhook URL, a secret.
+        raise SlackError(f"Slack is unreachable: {type(exc).__name__}") from None
     if resp.status_code >= 300:
         raise SlackError(f"Slack webhook returned {resp.status_code}: {resp.text[:200]}")
     logger.debug("Slack notify ok")

@@ -138,6 +138,34 @@ def _read_order(namespace: str, name: str) -> dict[str, Any]:
     return obj
 
 
+def _published_offers(status: dict[str, Any]) -> list[dict[str, Any]]:
+    published = [o for o in (status.get("matchingOffers") or []) if o.get("id") is not None]
+    cheapest = status.get("cheapestOfferId")
+    if published or not cheapest:
+        return published
+    # Status written before matchingOffers existed: only the cheapest is known.
+    return [{"id": cheapest, "pricePerHour": status.get("cheapestPricePerHour")}]
+
+
+def _pick(name: str, order: dict[str, Any], entry: dict[str, Any]) -> OrderPick:
+    status = order.get("status") or {}
+    bid = status.get("effectiveBidPerHour")
+    return OrderPick(
+        name=name,
+        generation=_generation(order),
+        offer_id=int(entry["id"]),
+        price_per_hour=float(entry.get("pricePerHour") or 0.0),
+        rental_type=status.get("rentalTypeInUse") or "on-demand",
+        bid_price_per_hour=float(bid) if bid is not None else None,
+        machine_id=_opt_int(entry.get("machineId")),
+        host_id=_opt_int(entry.get("hostId")),
+    )
+
+
+def _find_offer(offers: list[dict[str, Any]], offer_id: int) -> dict[str, Any] | None:
+    return next((o for o in offers if int(o["id"]) == offer_id), None)
+
+
 def fetch_order_candidates(
     namespace: str,
     name: str,
@@ -164,54 +192,25 @@ def fetch_order_candidates(
     A pin that is excluded or avoided is the offer this instance rents (a
     replacement) or just left (a restart): the whole pool is used instead.
     """
-    obj = _read_order(namespace, name)
-    status = obj.get("status") or {}
-    generation = _generation(obj)
-    bid = status.get("effectiveBidPerHour")
-
-    def pick(oid: int, price: float, entry: dict[str, Any] | None = None) -> OrderPick:
-        entry = entry or {}
-        return OrderPick(
-            name=name,
-            generation=generation,
-            offer_id=oid,
-            price_per_hour=price,
-            rental_type=status.get("rentalTypeInUse") or "on-demand",
-            bid_price_per_hour=float(bid) if bid is not None else None,
-            machine_id=_opt_int(entry.get("machineId")),
-            host_id=_opt_int(entry.get("hostId")),
-        )
-
-    published = [o for o in (status.get("matchingOffers") or []) if o.get("id") is not None]
-    offers = [o for o in published if not _on_excluded_host(o, exclude_hosts)]
-    if offer_id is not None and (int(offer_id) in exclude or int(offer_id) in avoid):
-        # The pin is the machine this instance rents (a replacement) or just
-        # left (a restart): choose from the pool instead.
-        offer_id = None
-    if offer_id is not None:
-        match = next((o for o in offers if int(o["id"]) == int(offer_id)), None)
+    order = _read_order(namespace, name)
+    offers = [
+        o for o in _published_offers(order.get("status") or {})
+        if not _on_excluded_host(o, exclude_hosts)
+    ]
+    if offer_id is not None and int(offer_id) not in {*exclude, *avoid}:
+        match = _find_offer(offers, int(offer_id))
         if match is None:
             raise kopf.TemporaryError(
                 f"VastOrder {namespace}/{name} offer {offer_id} no longer available",
                 delay=60,
             )
-        return [pick(int(offer_id), float(match.get("pricePerHour") or 0.0), match)]
+        return [_pick(name, order, match)]
 
-    ranked = sorted(
-        # Stable sort on "avoid" only: the Order already published its offers
-        # best-first (preferred subdivision, then price). Re-sorting by price
-        # here would undo the placement preference.
-        offers, key=lambda o: int(o["id"]) in avoid
-    )
-    picks = [
-        pick(int(o["id"]), float(o.get("pricePerHour") or 0.0), o)
-        for o in ranked
-        if int(o["id"]) not in exclude
-    ]
-    cheapest = status.get("cheapestOfferId")
-    if not picks and cheapest and int(cheapest) not in exclude and not published:
-        # Status written before matchingOffers existed: only the cheapest is known.
-        picks = [pick(int(cheapest), float(status.get("cheapestPricePerHour") or 0.0))]
+    # Stable sort on "avoid" only: the Order already published its offers
+    # best-first (preferred subdivision, then price). Re-sorting by price
+    # here would undo the placement preference.
+    ranked = sorted(offers, key=lambda o: int(o["id"]) in avoid)
+    picks = [_pick(name, order, o) for o in ranked if int(o["id"]) not in exclude]
     if not picks:
         raise kopf.TemporaryError(
             f"VastOrder {namespace}/{name} has no usable matching offers yet", delay=60

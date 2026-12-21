@@ -50,6 +50,7 @@ spec:
                       - InstanceStopped
                       - WorkerUnhealthy
                       - WorkerHealthy
+                      - OperationBlocked
                   default: [InstanceTerminated, RentalExpired]
                 actions:
                   type: object

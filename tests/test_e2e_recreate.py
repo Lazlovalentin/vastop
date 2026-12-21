@@ -5,7 +5,7 @@ The real handler functions are driven against an in-memory "world":
   * ``FakeVast`` — the Vast.ai marketplace: offers per rental market and the
     set of currently provisioned instances. The test mutates it to simulate
     a host reclaiming a machine or a bid instance being outbid (paused).
-  * ``FakeCustom`` — a CustomObjectsApi double backed by a dict store, shared
+  * ``FakeK8s`` — a CustomObjectsApi double backed by a dict store, shared
     by resolver (template/order reads) and the alert handler (instance reads,
     recreate status patch).
 
@@ -19,9 +19,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import kopf
 import pytest
 
-from vastai_operator import launcher, resolver
+from tests.fake_k8s import FakeK8s
+from vastai_operator import launcher, operations, resolver
 from vastai_operator.handlers import alert, instance, order
 from vastai_operator.vast_client import InstanceState, Offer, OfferFilters
 
@@ -112,6 +114,7 @@ class FakeVastClient:
             "status": "running",
             "public_ip": "5.6.7.8",
             "offer_id": kwargs["offer_id"],
+            "label": kwargs["label"],
         }
         return iid
 
@@ -126,36 +129,15 @@ class FakeVastClient:
             container_error=raw.get("container_error"),
         )
 
+    async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+        return [
+            {"id": i, "label": r.get("label"), "machine_id": None}
+            for i, r in self.world.instances.items()
+        ]
+
     async def destroy_instance(self, instance_id: int) -> None:
         self.world.destroyed.append(instance_id)
         self.world.instances.pop(instance_id, None)  # 404s are swallowed upstream
-
-
-class _ApiException(Exception):
-    def __init__(self, status: int) -> None:
-        super().__init__(f"fake k8s {status}")
-        self.status = status
-
-
-class FakeCustom:
-    """CustomObjectsApi double over a {(plural, name): obj} store."""
-
-    def __init__(self, store: dict[tuple[str, str], dict[str, Any]]) -> None:
-        self.store = store
-
-    def get_namespaced_custom_object(
-        self, *, group: str, version: str, namespace: str, plural: str, name: str
-    ) -> dict[str, Any]:
-        obj = self.store.get((plural, name))
-        if obj is None:
-            raise _ApiException(404)
-        return obj
-
-    def patch_namespaced_custom_object_status(
-        self, *, group: str, version: str, namespace: str, plural: str, name: str,
-        body: dict[str, Any],
-    ) -> None:
-        self.store[(plural, name)].setdefault("status", {}).update(body["status"])
 
 
 # ---------- world fixture ----------
@@ -169,20 +151,16 @@ def _api_key_env(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> FakeVast:
     vast = FakeVast()
-    store: dict[tuple[str, str], dict[str, Any]] = {}
-    custom = FakeCustom(store)
+    custom = FakeK8s()
+    store = custom.objects
 
-    # resolver's 404 detection checks `exc.status` on ApiException; our fake
-    # exception mirrors that, so swap the class it isinstance-checks against.
-    monkeypatch.setattr(resolver.k8s_client, "ApiException", _ApiException)
-    monkeypatch.setattr(alert.k8s_client, "ApiException", _ApiException, raising=False)
-
+    monkeypatch.setattr(operations, "_custom", lambda: custom)
     monkeypatch.setattr(resolver, "_custom", lambda: custom)
     monkeypatch.setattr(alert, "_custom", lambda: custom)
-    monkeypatch.setattr(launcher, "VastClient", lambda api_key: FakeVastClient(vast))
-    monkeypatch.setattr(alert, "VastClient", lambda api_key: FakeVastClient(vast))
+    monkeypatch.setattr(launcher, "VastClient", lambda api_key, owner_uid: FakeVastClient(vast))
+    monkeypatch.setattr(alert, "VastClient", lambda api_key, owner_uid: FakeVastClient(vast))
     monkeypatch.setattr(order, "_client_for", lambda spec, ns: FakeVastClient(vast))
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: FakeVastClient(vast))
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: FakeVastClient(vast))
     monkeypatch.setattr(alert, "_read_webhook", lambda ns, ref: "https://hooks/test")
 
     sent: list[dict[str, Any]] = []
@@ -197,7 +175,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> FakeVast:
 
     # Template is pre-synced (its own controller is out of scope here).
     store[("vasttemplates", "tmpl")] = {
-        "metadata": {"generation": 1},
+        "metadata": {"generation": 1, "resourceVersion": "1", "uid": "uid-inst"},
         "spec": {"image": "worker:latest", "diskGB": 32, "runtype": "ssh"},
         "status": {"phase": "Ready", "vastTemplateHash": "hash-1", "vastTemplateId": 1},
     }
@@ -211,10 +189,10 @@ def _seed_cr(
     instance_spec_extra: dict[str, Any] | None = None,
 ) -> None:
     world.k8s[("vastorders", "ord")] = {  # type: ignore[attr-defined]
-        "metadata": {"generation": 1}, "spec": order_spec, "status": {},
+        "metadata": {"generation": 1, "resourceVersion": "1", "uid": "uid-inst"}, "spec": order_spec, "status": {},
     }
     world.k8s[("vastinstances", "inst")] = {  # type: ignore[attr-defined]
-        "metadata": {"generation": 1},
+        "metadata": {"generation": 1, "resourceVersion": "1", "uid": "uid-inst"},
         "spec": {
             "templateRef": {"name": "tmpl"},
             "orderRef": {"name": "ord"},
@@ -223,7 +201,7 @@ def _seed_cr(
         "status": {},
     }
     world.k8s[("vastalerts", "al")] = {  # type: ignore[attr-defined]
-        "metadata": {"generation": 1},
+        "metadata": {"generation": 1, "resourceVersion": "1", "uid": "uid-inst"},
         "spec": {
             "instanceRef": {"name": "inst"},
             "slackWebhookSecretRef": {"name": "hook"},
@@ -249,8 +227,8 @@ async def _tick_instance(world: FakeVast) -> None:
     obj = world.k8s[("vastinstances", "inst")]  # type: ignore[attr-defined]
     patch = _Patch()
     await instance.sync_status(
-        spec=obj["spec"], status=obj.get("status", {}), patch=patch,
-        namespace=NS, logger=logger,
+        patch=patch,
+        namespace=NS, name="inst", uid="uid-inst", logger=logger,
     )
     _apply(obj, patch)
 
@@ -268,7 +246,9 @@ async def _tick_alert(world: FakeVast) -> None:
 async def _create_instance_cr(world: FakeVast) -> None:
     obj = world.k8s[("vastinstances", "inst")]  # type: ignore[attr-defined]
     patch = _Patch()
-    await instance.on_create(spec=obj["spec"], patch=patch, namespace=NS, logger=logger)
+    await instance.on_create(
+        patch=patch, namespace=NS, name="inst", uid="uid-inst", logger=logger,
+    )
     _apply(obj, patch)
 
 
@@ -530,7 +510,7 @@ async def test_rollover_launches_replacement_and_swaps_after_healthy(
     assert inst_cr["status"]["offerId"] == 402
     assert inst_cr["status"]["workerHealthy"] is True
     assert inst_cr["status"]["healthExternalPort"] == 50002
-    assert inst_cr["status"]["rolloverInstanceId"] is None
+    assert inst_cr["status"].get("rolloverInstanceId") is None
 
     # Alert observes the planned id swap (first_id -> replacement_id):
     # InstanceTerminated must NOT fire, no Slack.
@@ -543,3 +523,64 @@ async def test_rollover_launches_replacement_and_swaps_after_healthy(
     await _tick_instance(world)
     assert inst_cr["status"]["phase"] == "Running"
     assert inst_cr["status"]["instanceId"] == replacement_id
+
+
+# ---------- Slack outage ----------
+
+
+async def _slack_down(url: str, payload: dict[str, Any], *, timeout: float = 5.0) -> None:
+    raise alert.slack.SlackError("Slack webhook returned 503")
+
+
+async def test_slack_outage_does_not_stop_the_recreate(
+    world: FakeVast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_cr(world, order_spec={"price": {"maxPerHour": 0.5}},
+             alert_events=["InstanceTerminated"])
+    world.add_offer("on-demand", offer_id=101, price=0.20)
+    await _tick_order(world)
+    await _create_instance_cr(world)
+    first = world.k8s[("vastinstances", "inst")]["status"]["instanceId"]  # type: ignore[attr-defined]
+    await _tick_instance(world)
+    await _tick_alert(world)
+
+    world.reclaim(first)
+    await _tick_instance(world)
+    monkeypatch.setattr(alert.slack, "send_payload", _slack_down)
+    with pytest.raises(kopf.TemporaryError, match="Slack"):
+        await _tick_alert(world)
+    status = world.k8s[("vastinstances", "inst")]["status"]  # type: ignore[attr-defined]
+    assert status["instanceId"] != first
+
+
+async def test_notification_is_retried_after_a_slack_outage(
+    world: FakeVast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_cr(world, order_spec={"price": {"maxPerHour": 0.5}},
+             alert_events=["InstanceTerminated"])
+    al = world.k8s[("vastalerts", "al")]  # type: ignore[attr-defined]
+    al["spec"]["actions"] = {"notify": True, "recreate": False}
+    world.add_offer("on-demand", offer_id=101, price=0.20)
+    await _tick_order(world)
+    await _create_instance_cr(world)
+    await _tick_instance(world)
+    await _tick_alert(world)
+    world.reclaim(world.k8s[("vastinstances", "inst")]["status"]["instanceId"])  # type: ignore[attr-defined]
+    await _tick_instance(world)
+
+    async def _tick_and_store() -> None:
+        """kopf stores the patch also when the timer raised."""
+        patch = _Patch()
+        try:
+            await alert.watch(spec=al["spec"], status=al["status"], patch=patch,
+                              namespace=NS, logger=logger)
+        finally:
+            _apply(al, patch)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alert.slack, "send_payload", _slack_down)
+        with pytest.raises(kopf.TemporaryError):
+            await _tick_and_store()
+    assert not world.slack_sent  # type: ignore[attr-defined]
+    await _tick_and_store()
+    assert len(world.slack_sent) == 1  # type: ignore[attr-defined]

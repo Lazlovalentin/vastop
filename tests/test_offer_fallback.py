@@ -12,6 +12,7 @@ import kopf
 import pytest
 from kubernetes.client import ApiException
 
+from tests.fake_k8s import OpenJournal
 from vastai_operator import launcher, resolver
 from vastai_operator.handlers.instance import (
     REASON_BLUE_GREEN,
@@ -142,7 +143,7 @@ class _Client:
     script: ClassVar[list[Any]] = []
     calls: ClassVar[list[int]] = []
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, owner_uid: str | None = None) -> None:
         pass
 
     async def create_instance(self, *, offer_id: int, **_: Any) -> int:
@@ -176,7 +177,7 @@ def launch_env(monkeypatch: pytest.MonkeyPatch, order):  # type: ignore[no-untyp
 
 async def test_refused_offer_falls_through_to_next(launch_env) -> None:  # type: ignore[no-untyped-def]
     client = launch_env(VastAPIError("400 no_such_ask", status_code=400), 555)
-    result = await launcher.launch_instance(SPEC, "ns")
+    result = await launcher.launch_instance(SPEC, "ns", journal=OpenJournal())
     assert client.calls == [10, 11]
     assert result.instance_id == 555
     assert result.offer_id == 11
@@ -186,14 +187,14 @@ async def test_refused_offer_falls_through_to_next(launch_env) -> None:  # type:
 async def test_server_error_stops_without_trying_another_offer(launch_env) -> None:  # type: ignore[no-untyped-def]
     client = launch_env(VastAPIError("503 upstream", status_code=503), 555)
     with pytest.raises(launcher.LaunchError, match="503"):
-        await launcher.launch_instance(SPEC, "ns")
+        await launcher.launch_instance(SPEC, "ns", journal=OpenJournal())
     assert client.calls == [10], "an ambiguous failure must not rent a second offer"
 
 
 async def test_unknown_status_stops(launch_env) -> None:  # type: ignore[no-untyped-def]
     client = launch_env(VastAPIError("read timed out"), 555)
     with pytest.raises(launcher.LaunchError):
-        await launcher.launch_instance(SPEC, "ns")
+        await launcher.launch_instance(SPEC, "ns", journal=OpenJournal())
     assert client.calls == [10]
 
 
@@ -201,20 +202,20 @@ async def test_attempts_are_bounded(launch_env) -> None:  # type: ignore[no-unty
     refusal = VastAPIError("400", status_code=400)
     client = launch_env(refusal, refusal, refusal, 555)
     with pytest.raises(launcher.LaunchError, match=r"offer 10.*offer 11.*offer 12"):
-        await launcher.launch_instance(SPEC, "ns")
+        await launcher.launch_instance(SPEC, "ns", journal=OpenJournal())
     assert client.calls == [10, 11, 12]
 
 
 async def test_excluded_offer_is_never_asked_for(launch_env) -> None:  # type: ignore[no-untyped-def]
     client = launch_env(777)
-    result = await launcher.launch_instance(SPEC, "ns", exclude_offers={10, 11})
+    result = await launcher.launch_instance(SPEC, "ns", journal=OpenJournal(), exclude_offers={10, 11})
     assert client.calls == [12]
     assert result.offer_id == 12
 
 
 async def test_avoided_offer_is_asked_for_last(launch_env) -> None:  # type: ignore[no-untyped-def]
     client = launch_env(777)
-    await launcher.launch_instance(SPEC, "ns", avoid_offers={10})
+    await launcher.launch_instance(SPEC, "ns", journal=OpenJournal(), avoid_offers={10})
     assert client.calls == [11]
 
 

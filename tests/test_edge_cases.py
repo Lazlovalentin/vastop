@@ -9,6 +9,9 @@ from typing import Any
 import kopf
 import pytest
 
+from tests.fake_k8s import FakeK8s, OpenJournal
+from vastai_operator import operations
+
 
 @pytest.fixture(autouse=True)
 def _api_key_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -92,6 +95,7 @@ async def test_launch_instance_propagates_order_missing(
         await launcher.launch_instance(
             {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}},
             "default",
+            journal=OpenJournal(),
         )
 
 
@@ -179,12 +183,12 @@ async def test_instance_update_ignores_non_ref_changes(
     monkeypatch.setattr(instance, "_launch_and_patch", _should_not_call)
 
     diff = [kopf.DiffItem(operation="change", field=("spec", "envOverrides", "X"), old="a", new="b")]
-    await instance.on_update(
+    await instance._update(
         spec={"templateRef": {"name": "t"}, "orderRef": {"name": "o"}, "recreateOnRefChange": True},
         status={"instanceId": 99},
         diff=diff,
         patch=_Patch(),
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logging.getLogger("test"),
     )
 
@@ -197,10 +201,13 @@ async def test_instance_update_respects_no_recreate_flag(
     destroyed: list[int] = []
 
     class _FakeClient:
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
+
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
 
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: _FakeClient())
 
     async def _should_not_call(*a: Any, **k: Any) -> Any:
         raise AssertionError("_launch_and_patch must not be called when flag disabled")
@@ -210,12 +217,12 @@ async def test_instance_update_respects_no_recreate_flag(
     diff = [
         kopf.DiffItem(operation="change", field=("spec", "templateRef", "name"), old="a", new="b"),
     ]
-    await instance.on_update(
+    await instance._update(
         spec={"templateRef": {"name": "b"}, "orderRef": {"name": "o"}, "recreateOnRefChange": False},
         status={"instanceId": 99},
         diff=diff,
         patch=_Patch(),
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logging.getLogger("test"),
     )
     assert destroyed == []  # not destroyed because flag disabled
@@ -305,7 +312,7 @@ def test_cooldown_malformed_timestamp_treated_as_no_cooldown() -> None:
 async def test_search_offers_no_max_price() -> None:
     from vastai_operator.vast_client import OfferFilters, VastClient
 
-    client = VastClient(api_key="test")
+    client = VastClient(api_key="test", owner_uid="uid-1")
     await client.search_offers(
         OfferFilters(min_disk_gb=8, min_download_mbps=10)
     )
@@ -318,7 +325,7 @@ async def test_search_offers_no_max_price() -> None:
 async def test_destroy_instance_swallows_404() -> None:
     from vastai_operator.vast_client import VastClient
 
-    client = VastClient(api_key="test")
+    client = VastClient(api_key="test", owner_uid="uid-1")
 
     def _raise(**_: Any) -> None:
         raise Exception("404 not found")
@@ -444,13 +451,16 @@ async def test_sync_status_triggers_recreate_on_drift(
     destroyed: list[int] = []
 
     class _FakeClient:
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
+
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
 
         async def get_instance(self, *a: Any, **k: Any) -> Any:
             raise AssertionError("get_instance must not be called on drift path")
 
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: _FakeClient())
 
     launches: list[Any] = []
 
@@ -467,12 +477,15 @@ async def test_sync_status_triggers_recreate_on_drift(
 
     monkeypatch.setattr(instance, "launch_instance", _fake_launch)
 
+    k8s = FakeK8s()
+    k8s.add("vastinstances", "inst", metadata={"uid": "uid-1"}, status={"instanceId": 111})
+    monkeypatch.setattr(operations, "_custom", lambda: k8s)
     patch_obj = _Patch()
-    await instance.sync_status(
+    await instance._sync(
         spec={"templateRef": {"name": "t"}, "orderRef": {"name": "o"}},
         status={"instanceId": 111, "resolvedTemplate": "t@1"},
         patch=patch_obj,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logging.getLogger("test"),
     )
     assert destroyed == [111]

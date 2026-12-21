@@ -25,7 +25,7 @@ from kubernetes import client as k8s_client
 
 from ..config import CONFIG
 from ..placement import Placement, spread_key
-from ..surge import RENTED_FIELDS
+from ..surge import RENTED_FIELDS, launching
 
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
@@ -159,6 +159,10 @@ def _child_spread_keys(child: dict[str, Any], pool: Pool) -> set[tuple[Any, ...]
         for key in RENTED_FIELDS.get(field, ())
         if status.get(key) is not None
     }
+    keys.update(
+        (field, held) for field in pool.spread_by
+        if (held := launching(status, field)) is not None
+    )
     if not keys:
         entry = pool.entry(_child_offer(child))
         if entry:
@@ -196,20 +200,10 @@ async def reconcile(
         return
 
     children = _list_children(namespace, name)
-    desired_names = {_child_name(name, i) for i in range(desired)}
-
     # 1. Scale down: drop children beyond the desired index range.
-    for cname in list(children):
-        if cname not in desired_names:
-            _delete_child(namespace, cname, logger)
-            children.pop(cname, None)
-
-    # Children created before maxSurge/spreadBy existed or changed get the
-    # current surge settings; the VastInstance reads them on each launch.
+    children = _scale_down(namespace, name, children, desired, logger)
     surge_spec = _surge_spec(name, spec, pool)
-    for cname, existing in children.items():
-        if (existing.get("spec") or {}).get("surge") != surge_spec:
-            _patch_child_spec(namespace, cname, {"surge": surge_spec}, logger)
+    _sync_surge(namespace, children, surge_spec, logger)
 
     # 2. Free pool = advertised offers not pinned by a surviving child and,
     #    with spreadBy, not on a machine/host a surviving child occupies.
@@ -231,12 +225,46 @@ async def reconcile(
             )
             created += 1
             continue
-        launched = bool((child.get("status") or {}).get("instanceId"))
-        offer = _child_offer(child)
-        if not launched and (offer is None or offer not in pool_ids) and free:
+        if free and _needs_offer(child, pool_ids):
             _patch_child_offer(namespace, cname, free.take(), logger)
 
     _write_status(patch, desired, free.placeable, children, created)
+
+
+def _scale_down(
+    namespace: str,
+    group: str,
+    children: dict[str, dict[str, Any]],
+    desired: int,
+    logger: logging.Logger,
+) -> dict[str, dict[str, Any]]:
+    """Delete children beyond the desired index range; returns the survivors."""
+    wanted = {_child_name(group, i) for i in range(desired)}
+    for cname in children.keys() - wanted:
+        _delete_child(namespace, cname, logger)
+    return {cname: child for cname, child in children.items() if cname in wanted}
+
+
+def _sync_surge(
+    namespace: str,
+    children: dict[str, dict[str, Any]],
+    surge_spec: dict[str, Any],
+    logger: logging.Logger,
+) -> None:
+    """Children created before maxSurge/spreadBy existed or changed get the
+    current surge settings; the VastInstance reads them on each launch."""
+    for cname, child in children.items():
+        if (child.get("spec") or {}).get("surge") != surge_spec:
+            _patch_child_spec(namespace, cname, {"surge": surge_spec}, logger)
+
+
+def _needs_offer(child: dict[str, Any], pool_ids: Any) -> bool:
+    """Not launched yet, and its pinned offer is missing or was taken."""
+    status = child.get("status") or {}
+    if status.get("instanceId") or status.get("operation"):
+        return False
+    offer = _child_offer(child)
+    return offer is None or offer not in pool_ids
 
 
 def _surge_spec(group: str, spec: dict[str, Any], pool: Pool) -> dict[str, Any]:

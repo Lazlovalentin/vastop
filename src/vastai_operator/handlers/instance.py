@@ -9,13 +9,14 @@ from typing import Any
 
 import kopf
 
-from .. import surge
+from .. import operations, surge
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
 from ..launcher import LaunchError, LaunchResult, launch_instance, was_launched
+from ..operations import Journal, OperationBlocked, OperationPending, Ref
 from ..resolver import fetch_template, resolve_api_key
 from ..timeutils import seconds_since
-from ..vast_client import InstanceState, VastAPIError, VastClient
+from ..vast_client import InstanceState, NotOwnedError, VastAPIError, VastClient
 
 
 @dataclass(frozen=True)
@@ -125,8 +126,8 @@ VERSION = CONFIG.api_version
 PLURAL = "vastinstances"
 
 
-def _client_for(spec: dict[str, Any], namespace: str) -> VastClient:
-    return VastClient(api_key=resolve_api_key(spec, namespace))
+def _client_for(spec: dict[str, Any], ref: Ref) -> VastClient:
+    return VastClient(api_key=resolve_api_key(spec, ref.namespace), owner_uid=ref.uid)
 
 
 def _phase_from_status(status: str) -> str:
@@ -144,68 +145,141 @@ def _phase_from_status(status: str) -> str:
 
 async def _launch_and_patch(
     spec: dict[str, Any],
+    status: dict[str, Any],
     patch: kopf.Patch,
-    namespace: str,
+    ref: Ref,
     logger: logging.Logger,
     *,
-    name: str,
     avoid_offers: set[int] | frozenset[int] = frozenset(),
 ) -> LaunchResult:
     patch.status["phase"] = "Resolving"
     # In a group, stay off the offers and hosts the sibling replicas hold.
-    sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, namespace, name)
+    sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
     try:
         result = await launch_instance(
-            spec, namespace, exclude_offers=sibling_offers, avoid_offers=avoid_offers,
+            spec, ref.namespace, journal=Journal(ref, operations.SERVING, status),
+            exclude_offers=sibling_offers, avoid_offers=avoid_offers,
             exclude_hosts=sibling_hosts,
         )
     except LaunchError as exc:
         raise kopf.TemporaryError(str(exc), delay=60) from exc
 
-    patch.status["instanceId"] = result.instance_id
-    patch.status["offerId"] = result.offer_id
-    patch.status["hostId"] = result.order.host_id
-    patch.status["machineId"] = result.order.machine_id
-    patch.status["resolvedTemplate"] = result.template.resolved_marker
-    patch.status["resolvedTemplateHash"] = result.template.template_hash_id
-    patch.status["resolvedOrder"] = result.order.resolved_marker
-    patch.status["phase"] = "Creating"
-    patch.status["message"] = f"Provisioning from offer {result.offer_id}"
-    patch.status["lastLaunchTime"] = dt.datetime.now(dt.UTC).isoformat()
-    # New rental, new worker: forget previous health observations.
-    patch.status["workerHealthy"] = None
-    patch.status["healthFailureCount"] = 0
-    patch.status["healthExternalPort"] = None
+    patch.status.update(
+        operations.serving_status(
+            operations.rental_record(result.template, result.order),
+            result.instance_id,
+            dt.datetime.now(dt.UTC).isoformat(),
+        )
+    )
     logger.info("VastInstance launched: %s", result.instance_id)
     return result
 
 
 @kopf.on.create(GROUP, VERSION, PLURAL)
 async def on_create(
-    spec: dict[str, Any],
     patch: kopf.Patch,
     namespace: str,
+    name: str,
+    uid: str,
     logger: logging.Logger,
-    name: str = "",
     **_: Any,
 ) -> dict[str, Any]:
-    result = await _launch_and_patch(spec, patch, namespace, logger, name=name)
+    ref = Ref(namespace, name, uid)
+    async with operations.exclusive(ref, patch) as live:
+        return await _create(live["spec"], live["status"], patch, ref, logger)
+
+
+async def _create(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    logger: logging.Logger,
+) -> dict[str, Any]:
+    if operations.observe_only(spec):
+        patch.status["phase"] = "Pending"
+        patch.status["message"] = "ObserveOnly: nothing is launched"
+        return {}
+    if status.get("operation"):
+        # An earlier attempt was cut off between the create and this status.
+        await _settle(spec, patch, ref, logger)
+    instance_id = patch.status.get("instanceId") or status.get("instanceId")
+    if instance_id:
+        return {"instanceId": instance_id}
+    result = await _launch_and_patch(spec, status, patch, ref, logger)
     return {"offerId": result.offer_id, "instanceId": result.instance_id}
+
+
+async def _settle(
+    spec: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    logger: logging.Logger,
+) -> bool:
+    """Resolve the recorded launch. True = its rental was found and adopted."""
+    adopted = await operations.settle(_client_for(spec, ref), ref)
+    if adopted is None:
+        return False
+    patch.status.update(adopted)
+    logger.warning(
+        "Adopted rental %s from an interrupted launch",
+        adopted.get("instanceId") or adopted.get("rolloverInstanceId"),
+    )
+    return True
+
+
+def _built_from_refs(spec: dict[str, Any], status: dict[str, Any], prefix: str) -> bool:
+    """Whether the rental recorded under ``prefix`` uses the refs of the spec."""
+    return all(
+        str(status.get(prefix + kind) or "").split("@", 1)[0] == spec[ref_field]["name"]
+        for kind, ref_field in (("Template", "templateRef"), ("Order", "orderRef"))
+    )
+
+
+async def _already_replaced(
+    spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, ref: Ref
+) -> bool:
+    """kopf replays a change whose handler was cut off; do not carry it out twice."""
+    green = status.get("rolloverInstanceId")
+    if green and _built_from_refs(spec, status, "rolloverResolved"):
+        return True
+    if not _built_from_refs(spec, status, "resolved"):
+        return False
+    if green:  # changed back to what is serving: the replacement is obsolete
+        await _destroy_or_retry(_client_for(spec, ref), int(green))
+        _clear_rollover(patch)
+    return True
 
 
 @kopf.on.update(GROUP, VERSION, PLURAL)
 async def on_update(
+    diff: kopf.Diff,
+    patch: kopf.Patch,
+    namespace: str,
+    name: str,
+    uid: str,
+    logger: logging.Logger,
+    **_: Any,
+) -> None:
+    ref = Ref(namespace, name, uid)
+    async with operations.exclusive(ref, patch) as live:
+        await _update(live["spec"], live["status"], diff, patch, ref, logger)
+
+
+async def _update(
     spec: dict[str, Any],
     status: dict[str, Any],
     diff: kopf.Diff,
     patch: kopf.Patch,
-    namespace: str,
+    ref: Ref,
     logger: logging.Logger,
-    name: str = "",
-    **_: Any,
 ) -> None:
-    instance_id = status.get("instanceId")
-    if not instance_id:
+    if operations.observe_only(spec):
+        return
+    if not status.get("instanceId"):
+        if _observe_only_lifted(diff) and not was_launched(status):
+            # Nothing was ever launched here, so no other handler will do it.
+            await _launch_and_patch(spec, status, patch, ref, logger)
         return
 
     watched = {
@@ -220,17 +294,46 @@ async def on_update(
         logger.warning("Refs changed but recreateOnRefChange=false; ignoring")
         return
 
-    client = _client_for(spec, namespace)
+    if status.get("operationBlocked"):
+        raise kopf.TemporaryError(str(status["operationBlocked"]), delay=60)
+    if status.get("operation") and await _settle(spec, patch, ref, logger):
+        # The interrupted launch may be this very change; decide on the result.
+        raise kopf.TemporaryError("adopted an interrupted launch", delay=5)
+    if await _already_replaced(spec, status, patch, ref):
+        return
+    logger.info("Refs changed (%s); replacing instance %s", changed, status["instanceId"])
+    await _replace_after_ref_change(spec, status, patch, ref, logger)
+
+
+async def _check_launchable(client: VastClient, status: dict[str, Any], ref: Ref) -> None:
+    """Before destroying a rental to replace it: would the launch be allowed?"""
+    await Journal(ref, operations.SERVING, status).open(client)
+
+
+def _observe_only_lifted(diff: kopf.Diff) -> bool:
+    return any(
+        tuple(d.field) == ("spec", "managementPolicy") and d.old == operations.OBSERVE_ONLY
+        for d in diff
+    )
+
+
+async def _replace_after_ref_change(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    logger: logging.Logger,
+) -> None:
+    client = _client_for(spec, ref)
     strategy = UpdateStrategy.from_spec(spec)
     if strategy.blue_green:
         # A replacement already in flight was built from the old refs.
         stale = status.get("rolloverInstanceId")
         if stale:
-            await _destroy_quietly(client, int(stale), logger)
+            await _destroy_or_retry(client, int(stale))
             _clear_rollover(patch)
-        logger.info("Refs changed (%s); blue-green replacing instance %s", changed, instance_id)
         granted = await _gated_replacement(
-            spec, status, patch, namespace, name,
+            spec, status, patch, ref,
             Replacement(REASON_BLUE_GREEN, strategy.require_healthy,
                         "Blue-green update after ref change"),
         )
@@ -239,13 +342,13 @@ async def on_update(
             raise kopf.TemporaryError("waiting for a surge slot", delay=30)
         return
 
-    logger.info("Refs changed (%s); destroying instance %s and recreating", changed, instance_id)
-    await client.destroy_instance(int(instance_id))
+    await _check_launchable(client, status, ref)
+    await client.destroy_instance(int(status["instanceId"]))
     patch.status["instanceId"] = None
     patch.status["phase"] = "Resolving"
     patch.status["message"] = "Recreating after ref change"
     try:
-        await _launch_and_patch(spec, patch, namespace, logger, name=name)
+        await _launch_and_patch(spec, status, patch, ref, logger)
     except kopf.TemporaryError as exc:
         # The old rental is already destroyed. Raising would make kopf replay
         # this same diff later, by which time the sync timer has relaunched --
@@ -256,25 +359,55 @@ async def on_update(
 
 @kopf.on.delete(GROUP, VERSION, PLURAL)
 async def on_delete(
-    spec: dict[str, Any],
-    status: dict[str, Any],
+    patch: kopf.Patch,
     namespace: str,
+    name: str,
+    uid: str,
     logger: logging.Logger,
     **_: Any,
 ) -> None:
-    instance_id = status.get("instanceId")
-    rollover_id = status.get("rolloverInstanceId")
-    if not instance_id and not rollover_id:
-        logger.info("No instanceId in status; nothing to destroy")
-        return
-    client = _client_for(spec, namespace)
-    if instance_id:
-        await client.destroy_instance(int(instance_id))
-        logger.info("Destroyed Vast.ai instance %s", instance_id)
-    if rollover_id:
-        # A rollover was in flight: the replacement rental must die too.
-        await client.destroy_instance(int(rollover_id))
-        logger.info("Destroyed in-flight rollover instance %s", rollover_id)
+    """Destroy everything this object rented; the finalizer stays until then."""
+    ref = Ref(namespace, name, uid)
+    async with operations.exclusive(ref, patch) as live:
+        if operations.observe_only(live["spec"]):
+            logger.info("ObserveOnly: leaving the rental on Vast.ai")
+        elif operations.ever_launched(live["status"]):
+            await _destroy_all(live["spec"], live["status"], ref, logger)
+        else:
+            logger.info("Nothing was ever launched; nothing to destroy")
+
+
+async def _destroy_all(
+    spec: dict[str, Any], status: dict[str, Any], ref: Ref, logger: logging.Logger
+) -> None:
+    client = _client_for(spec, ref)
+    adopted = await operations.settle(client, ref) or {}
+    recorded = {
+        int(source[key])
+        for source in (status, adopted)
+        for key in ("instanceId", "rolloverInstanceId")
+        if source.get(key)
+    }
+    destroyed = set()
+    for instance_id in sorted(recorded):
+        try:
+            await client.destroy_instance(instance_id)
+            destroyed.add(instance_id)
+            logger.info("Destroyed Vast.ai instance %s", instance_id)
+        except NotOwnedError as exc:
+            logger.warning("Left alone: %s", exc)
+
+    rows = await client.list_instances()
+    alive = sorted(destroyed & {int(row["id"]) for row in rows})
+    if alive:
+        raise kopf.TemporaryError(f"Vast.ai still lists instances {alive}", delay=15)
+    leftover = operations.unrecorded(rows, ref.uid, {})
+    if leftover:
+        raise kopf.TemporaryError(
+            f"Vast.ai instances {leftover} carry this VastInstance's label but it has no "
+            "record of them; destroy them or remove the label to finish the deletion",
+            delay=60,
+        )
 
 
 def _check_template_drift(
@@ -324,17 +457,35 @@ def _adopt_unchanged_template(
 
 @kopf.timer(GROUP, VERSION, PLURAL, interval=CONFIG.sync_interval_seconds, idle=10)
 async def sync_status(
+    patch: kopf.Patch,
+    namespace: str,
+    name: str,
+    uid: str,
+    logger: logging.Logger,
+    **_: Any,
+) -> None:
+    ref = Ref(namespace, name, uid)
+    async with operations.exclusive(ref, patch) as live:
+        await _sync(live["spec"], live["status"], patch, ref, logger)
+
+
+async def _sync(
     spec: dict[str, Any],
     status: dict[str, Any],
     patch: kopf.Patch,
-    namespace: str,
+    ref: Ref,
     logger: logging.Logger,
-    name: str = "",
-    **_: Any,
 ) -> None:
+    if operations.observe_only(spec):
+        await _observe(spec, status, patch, _client_for(spec, ref))
+        return
+    if not await _may_launch(spec, status, patch, ref, logger):
+        await _sync_without_launching(spec, status, patch, ref, logger)
+        return
+
     instance_id = status.get("instanceId")
     if not instance_id:
-        await _relaunch_if_pending(spec, status, patch, namespace, logger, name)
+        await _relaunch_if_pending(spec, status, patch, ref, logger)
         return
 
     if status.get("replacementWait"):
@@ -342,70 +493,254 @@ async def sync_status(
     strategy = UpdateStrategy.from_spec(spec)
     replacement_started = False
     in_flight = bool(status.get("rolloverInstanceId"))
-    drift = not in_flight and _check_template_drift(spec, status, namespace)
-    if not in_flight and not drift:
-        _adopt_unchanged_template(spec, status, patch, namespace)
-    if strategy.blue_green and drift:
-        marker = _live_template_marker(spec, namespace)
-        if marker and marker == status.get("blueGreenFailedTemplate"):
-            # This template version already failed its blue-green gate;
-            # don't relaunch every sync. A new template version retries.
-            pass
-        else:
-            try:
-                replacement_started = await _gated_replacement(
-                    spec, status, patch, namespace, name,
-                    Replacement(REASON_BLUE_GREEN, strategy.require_healthy,
-                                "Blue-green update after VastTemplate change"),
-                )
-            except kopf.TemporaryError as exc:
-                # Keep mirroring the serving rental; the next tick retries.
-                logger.warning("Blue-green replacement not launched: %s", exc)
-                patch.status["replacementWait"] = f"Replacement launch failed: {exc}"
-            if replacement_started:
-                logger.info(
-                    "VastTemplate drift detected (was %s); blue-green replacing instance %s",
-                    status.get("resolvedTemplate"), instance_id,
-                )
-    elif not strategy.blue_green and drift:
-        logger.info(
-            "VastTemplate drift detected (was %s); destroying instance %s and recreating",
-            status.get("resolvedTemplate"),
-            instance_id,
+    drift = not in_flight and _drifted(spec, status, patch, ref.namespace)
+    if drift and strategy.blue_green:
+        replacement_started = await _replace_after_drift(
+            spec, status, patch, ref, strategy, logger
         )
-        client = _client_for(spec, namespace)
-        try:
-            await client.destroy_instance(int(instance_id))
-        except VastAPIError as exc:
-            # An already-gone rental is not an error (destroy swallows 404), so
-            # this one may still be running: launching now would pay for two.
-            raise kopf.TemporaryError(
-                f"Destroy failed during template-drift recreate: {exc}", delay=60
-            ) from exc
-        patch.status["instanceId"] = None
-        patch.status["phase"] = "Resolving"
-        patch.status["message"] = "Recreating after VastTemplate update"
-        await _launch_and_patch(spec, patch, namespace, logger, name=name)
+    elif drift:
+        await _recreate_after_drift(spec, status, patch, ref, logger)
         return
 
-    client = _client_for(spec, namespace)
+    client = _client_for(spec, ref)
     state: InstanceState | None = await client.get_instance(int(instance_id))
     restart = RestartConfig.from_spec(spec)
-    if state is None and in_flight:
-        # The serving rental is gone (expired, reclaimed) while a replacement
-        # is on its way: promote the replacement instead of restarting.
-        await _finish_rollover(spec, status, patch, RolloverConfig.from_spec(spec), client, logger)
+    if state is None:
+        await _rental_gone(spec, status, patch, restart, client, ref, logger)
         return
+    phase = _mirror_state(spec, status, patch, state)
+
+    # An in-flight rollover already has a replacement on the way; let it finish
+    # rather than destroying the rental it is about to take over from.
+    if restart.enabled and not in_flight and not replacement_started:
+        reason = _restart_reason(restart, phase, status)
+        if reason is not None:
+            await _restart(
+                spec, status, patch, restart, ref, logger,
+                reason=reason, client=client, destroy_id=int(instance_id),
+            )
+            return
+
+    if replacement_started:
+        return  # green launched this tick; promotion is checked next sync
+    await _maybe_rollover(spec, status, patch, state, client, ref, logger)
+
+
+def _order_changed(spec: dict[str, Any], status: dict[str, Any]) -> bool:
+    """An orderRef change on_update did not act on (made during ObserveOnly, or
+    while an older launch was still being settled)."""
+    launched_from = status.get("resolvedOrder")
+    if not launched_from or not spec.get("recreateOnRefChange", True):
+        return False
+    return str(launched_from).split("@", 1)[0] != (spec.get("orderRef") or {}).get("name")
+
+
+def _drifted(
+    spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, namespace: str
+) -> bool:
+    if _check_template_drift(spec, status, namespace) or _order_changed(spec, status):
+        return True
+    _adopt_unchanged_template(spec, status, patch, namespace)
+    return False
+
+
+async def _observe(
+    spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, client: VastClient
+) -> None:
+    """ObserveOnly: mirror the rental, change nothing on Vast.ai.
+
+    An external rental goes to ``observedInstanceId``, never ``instanceId``:
+    everything that destroys or replaces works from ``instanceId``, so lifting
+    ObserveOnly later cannot turn someone else's rental into ours.
+    """
+    external = spec.get("externalInstanceId")
+    if external and status.get("observedInstanceId") != external:
+        patch.status["observedInstanceId"] = external
+    instance_id = external or status.get("instanceId")
+    if not instance_id:
+        patch.status["message"] = "ObserveOnly: no rental to observe"
+        return
+    state = await client.get_instance(int(instance_id))
     if state is None:
         _set_phase(status, patch, "Failed")
         patch.status["message"] = f"Instance {instance_id} not found on Vast.ai"
-        if restart.enabled:
-            await _restart(
-                spec, status, patch, restart, namespace, logger,
-                reason="rental not found on Vast.ai", name=name,
-            )
         return
+    _mirror_state(spec, status, patch, state)
 
+
+async def _may_launch(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    logger: logging.Logger,
+) -> bool:
+    """False while an earlier launch is unsettled or unknown rentals exist.
+
+    Runs before anything is destroyed for a recreate, so a blocked instance
+    keeps the rental it has.
+    """
+    if status.get("observedInstanceId"):
+        patch.status["observedInstanceId"] = None
+    if status.get("operation"):
+        await _try_settle(spec, patch, ref, logger)
+        return False  # the next tick works from the settled status
+    if not operations.ever_launched(status):
+        return True  # nothing can be out there; on_create owns the launch
+    try:
+        surplus = await operations.find_unrecorded(_client_for(spec, ref), ref, status)
+    except VastAPIError as exc:
+        # Without the inventory a launch is not safe; mirroring still works.
+        logger.warning("Cannot list rentals: %s", exc)
+        return False
+    if surplus:
+        _hold_launches(status, patch, surplus, logger)
+        return False
+    for key in ("operationBlocked", "unrecordedRentals"):
+        if status.get(key):
+            patch.status[key] = None
+    return True
+
+
+async def _try_settle(
+    spec: dict[str, Any], patch: kopf.Patch, ref: Ref, logger: logging.Logger
+) -> None:
+    try:
+        await _settle(spec, patch, ref, logger)
+    except OperationBlocked as exc:
+        logger.warning("Launches blocked: %s", exc)
+        patch.status["operationBlocked"] = str(exc)
+    except (OperationPending, VastAPIError) as exc:
+        logger.info("Launch not settled: %s", exc)
+
+
+def _hold_launches(
+    status: dict[str, Any], patch: kopf.Patch, surplus: list[int], logger: logging.Logger
+) -> None:
+    """A rental destroyed moments ago can still be listed: hold launches now,
+    but call it blocked (and alert) only when it is there on the next tick."""
+    if set(surplus) & set(status.get("unrecordedRentals") or []):
+        message = operations.blocked_message(surplus)
+        logger.error("Launches blocked: %s", message)
+        patch.status["operationBlocked"] = message
+    patch.status["unrecordedRentals"] = surplus
+
+
+async def _sync_without_launching(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    logger: logging.Logger,
+) -> None:
+    """Mirror state and finish a replacement that is already rented."""
+    settled = patch.status.get("instanceId") or patch.status.get("rolloverInstanceId")
+    client = _client_for(spec, ref)
+    if status.get("rolloverInstanceId") and not settled:
+        await _finish_rollover(
+            spec, status, patch, RolloverConfig.from_spec(spec), client, logger
+        )
+    instance_id = status.get("instanceId")
+    if not instance_id or patch.status.get("instanceId"):
+        return
+    state = await client.get_instance(int(instance_id))
+    if state is not None:
+        _mirror_state(spec, status, patch, state)
+        return
+    _set_phase(status, patch, "Failed")
+    patch.status["message"] = f"Instance {instance_id} not found on Vast.ai"
+
+
+async def _replace_after_drift(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    strategy: UpdateStrategy,
+    logger: logging.Logger,
+) -> bool:
+    """Launch a blue-green replacement for a changed template. True = launched."""
+    marker = _live_template_marker(spec, ref.namespace)
+    if marker and marker == status.get("blueGreenFailedTemplate"):
+        # This template version already failed its blue-green gate; don't
+        # relaunch every sync. A new template version retries.
+        return False
+    try:
+        started = await _gated_replacement(
+            spec, status, patch, ref,
+            Replacement(REASON_BLUE_GREEN, strategy.require_healthy,
+                        "Blue-green update after VastTemplate change"),
+        )
+    except kopf.TemporaryError as exc:
+        # Keep mirroring the serving rental; the next tick retries.
+        logger.warning("Blue-green replacement not launched: %s", exc)
+        patch.status["replacementWait"] = f"Replacement launch failed: {exc}"
+        return False
+    if started:
+        logger.info(
+            "VastTemplate drift detected (was %s); blue-green replacing instance %s",
+            status.get("resolvedTemplate"), status.get("instanceId"),
+        )
+    return started
+
+
+async def _recreate_after_drift(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    ref: Ref,
+    logger: logging.Logger,
+) -> None:
+    """Destroy the rental, then launch one from the changed template."""
+    instance_id = int(status["instanceId"])
+    logger.info(
+        "VastTemplate drift detected (was %s); destroying instance %s and recreating",
+        status.get("resolvedTemplate"),
+        instance_id,
+    )
+    client = _client_for(spec, ref)
+    await _check_launchable(client, status, ref)
+    try:
+        await client.destroy_instance(instance_id)
+    except VastAPIError as exc:
+        # An already-gone rental is not an error (destroy swallows 404), so
+        # this one may still be running: launching now would pay for two.
+        raise kopf.TemporaryError(
+            f"Destroy failed during template-drift recreate: {exc}", delay=60
+        ) from exc
+    patch.status["instanceId"] = None
+    patch.status["phase"] = "Resolving"
+    patch.status["message"] = "Recreating after VastTemplate update"
+    await _launch_and_patch(spec, status, patch, ref, logger)
+
+
+async def _rental_gone(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    restart: RestartConfig,
+    client: VastClient,
+    ref: Ref,
+    logger: logging.Logger,
+) -> None:
+    """The serving rental no longer exists on Vast.ai (expired, reclaimed)."""
+    if status.get("rolloverInstanceId"):
+        # A replacement is on its way: promote it instead of restarting.
+        await _finish_rollover(spec, status, patch, RolloverConfig.from_spec(spec), client, logger)
+        return
+    _set_phase(status, patch, "Failed")
+    patch.status["message"] = f"Instance {status['instanceId']} not found on Vast.ai"
+    if restart.enabled:
+        await _restart(
+            spec, status, patch, restart, ref, logger,
+            reason="rental not found on Vast.ai",
+        )
+
+
+def _mirror_state(
+    spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, state: InstanceState
+) -> str:
+    """Copy the live rental state into status; returns the phase."""
     start_failure = state.start_failure
     phase = "Failed" if start_failure else _phase_from_status(state.status)
     _set_phase(status, patch, phase)
@@ -422,30 +757,14 @@ async def sync_status(
         if state.end_date
         else None
     )
-
     # Persist the external port for the health prober: the dedicated
     # probe_health timer runs much more often than this sync and must not
     # burn a Vast.ai API call per probe just to learn the port mapping.
     hc = HealthCheckConfig.from_spec(spec)
-    if hc is not None:
-        external = state.external_port(hc.port)
-        if external is not None:
-            patch.status["healthExternalPort"] = external
-
-    # An in-flight rollover already has a replacement on the way; let it finish
-    # rather than destroying the rental it is about to take over from.
-    if restart.enabled and not in_flight and not replacement_started:
-        reason = _restart_reason(restart, phase, status)
-        if reason is not None:
-            await _restart(
-                spec, status, patch, restart, namespace, logger,
-                reason=reason, client=client, destroy_id=int(instance_id), name=name,
-            )
-            return
-
-    if replacement_started:
-        return  # green launched this tick; promotion is checked next sync
-    await _maybe_rollover(spec, status, patch, state, client, namespace, logger, name)
+    external = state.external_port(hc.port) if hc is not None else None
+    if external is not None:
+        patch.status["healthExternalPort"] = external
+    return phase
 
 
 def _set_phase(status: dict[str, Any], patch: kopf.Patch, phase: str) -> None:
@@ -473,13 +792,12 @@ async def _restart(
     status: dict[str, Any],
     patch: kopf.Patch,
     restart: RestartConfig,
-    namespace: str,
+    ref: Ref,
     logger: logging.Logger,
     *,
     reason: str,
     client: VastClient | None = None,
     destroy_id: int | None = None,
-    name: str = "",
 ) -> None:
     """Replace the rental: destroy the old one if it still exists, launch anew."""
     since_launch = seconds_since(status.get("lastLaunchTime"))
@@ -490,6 +808,7 @@ async def _restart(
 
     logger.warning("Restarting VastInstance: %s", reason)
     if client is not None and destroy_id is not None:
+        await _check_launchable(client, status, ref)
         try:
             await client.destroy_instance(destroy_id)
         except VastAPIError as exc:
@@ -505,7 +824,7 @@ async def _restart(
     patch.status["lastRestartReason"] = reason
     # The machine that just failed us is not a good place for the next rental.
     await _launch_and_patch(
-        spec, patch, namespace, logger, name=name, avoid_offers=_rented_offers(status)
+        spec, status, patch, ref, logger, avoid_offers=_rented_offers(status)
     )
 
 
@@ -513,9 +832,8 @@ async def _relaunch_if_pending(
     spec: dict[str, Any],
     status: dict[str, Any],
     patch: kopf.Patch,
-    namespace: str,
+    ref: Ref,
     logger: logging.Logger,
-    name: str,
 ) -> None:
     """Finish a replacement that destroyed the old rental but failed to launch.
 
@@ -533,12 +851,12 @@ async def _relaunch_if_pending(
         await _finish_rollover(
             spec, status, patch,
             RolloverConfig.from_spec(spec) or RolloverConfig(),
-            _client_for(spec, namespace), logger,
+            _client_for(spec, ref), logger,
         )
         return
 
     logger.info("VastInstance has no rental after a failed replacement; relaunching")
-    await _launch_and_patch(spec, patch, namespace, logger, name=name)
+    await _launch_and_patch(spec, status, patch, ref, logger)
 
 
 def _live_template_marker(spec: dict[str, Any], namespace: str) -> str | None:
@@ -551,11 +869,15 @@ def _live_template_marker(spec: dict[str, Any], namespace: str) -> str | None:
         return None
 
 
-async def _destroy_quietly(client: VastClient, instance_id: int, logger: logging.Logger) -> None:
+async def _destroy_or_retry(client: VastClient, instance_id: int) -> None:
+    """Destroy a replacement, keeping its record until that worked: a rental
+    that is forgotten here would be paid for and block later launches."""
     try:
         await client.destroy_instance(instance_id)
     except VastAPIError as exc:
-        logger.warning("Destroy of instance %s failed: %s", instance_id, exc)
+        raise kopf.TemporaryError(
+            f"Destroy of instance {instance_id} failed: {exc}", delay=60
+        ) from exc
 
 
 def _rented_offers(status: dict[str, Any]) -> set[int]:
@@ -571,15 +893,18 @@ async def _start_replacement(
     spec: dict[str, Any],
     status: dict[str, Any],
     patch: kopf.Patch,
-    namespace: str,
+    ref: Ref,
     plan: Replacement,
-    name: str = "",
 ) -> None:
     """Launch a replacement rental next to the current one (rollover slot)."""
     try:
-        sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, namespace, name)
+        sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
         result = await launch_instance(
-            spec, namespace,
+            spec, ref.namespace,
+            journal=Journal(
+                ref, operations.REPLACEMENT, status,
+                reason=plan.reason, require_healthy=plan.require_healthy,
+            ),
             exclude_offers=_rented_offers(status) | sibling_offers
             | {int(o) for o in status.get("replacementFailedOffers") or []},
             exclude_hosts=sibling_hosts,
@@ -587,16 +912,15 @@ async def _start_replacement(
     except LaunchError as exc:
         raise kopf.TemporaryError(f"Replacement launch failed: {exc}", delay=60) from exc
 
-    patch.status["rolloverInstanceId"] = result.instance_id
-    patch.status["rolloverOfferId"] = result.offer_id
-    patch.status["rolloverHostId"] = result.order.host_id
-    patch.status["rolloverMachineId"] = result.order.machine_id
-    patch.status["rolloverLaunchTime"] = dt.datetime.now(dt.UTC).isoformat()
-    patch.status["rolloverResolvedTemplate"] = result.template.resolved_marker
-    patch.status["rolloverResolvedOrder"] = result.order.resolved_marker
-    patch.status["rolloverResolvedTemplateHash"] = result.template.template_hash_id
-    patch.status["rolloverReason"] = plan.reason
-    patch.status["rolloverRequireHealthy"] = plan.require_healthy
+    patch.status.update(
+        operations.replacement_status(
+            operations.rental_record(result.template, result.order),
+            result.instance_id,
+            dt.datetime.now(dt.UTC).isoformat(),
+            plan.reason,
+            plan.require_healthy,
+        )
+    )
     patch.status["message"] = (
         f"{plan.message}: replacement {result.instance_id} launched, "
         f"waiting for it to become healthy"
@@ -609,9 +933,8 @@ async def _maybe_rollover(
     patch: kopf.Patch,
     state: InstanceState,
     client: VastClient,
-    namespace: str,
+    ref: Ref,
     logger: logging.Logger,
-    name: str = "",
 ) -> None:
     cfg = RolloverConfig.from_spec(spec)
 
@@ -637,7 +960,7 @@ async def _maybe_rollover(
         state.id, remaining, cfg.before_expiry_seconds,
     )
     await _gated_replacement(
-        spec, status, patch, namespace, name,
+        spec, status, patch, ref,
         Replacement(REASON_EXPIRY, cfg.require_healthy, "Rollover in progress"),
     )
 
@@ -646,22 +969,21 @@ async def _gated_replacement(
     spec: dict[str, Any],
     status: dict[str, Any],
     patch: kopf.Patch,
-    namespace: str,
-    name: str,
+    ref: Ref,
     plan: Replacement,
 ) -> bool:
     """_start_replacement behind the group's maxSurge. False = deferred."""
-    granted, why = surge.acquire(spec, namespace, name)
+    granted, why = surge.acquire(spec, ref.namespace, ref.name)
     if not granted:
-        _log.info("%s/%s replacement deferred: %s", namespace, name, why)
+        _log.info("%s/%s replacement deferred: %s", ref.namespace, ref.name, why)
         # Not status.message: the live-state mirror rewrites that every tick.
         patch.status["replacementWait"] = f"{plan.message} deferred: {why}"
         return False
     patch.status["replacementWait"] = None
     try:
-        await _start_replacement(spec, status, patch, namespace, plan, name)
+        await _start_replacement(spec, status, patch, ref, plan)
     except BaseException:
-        surge.release(spec, namespace, name)
+        surge.release(spec, ref.namespace, ref.name)
         raise
     return True
 
@@ -681,7 +1003,7 @@ async def _drop_failed_replacement(
     logger: logging.Logger,
 ) -> None:
     """Destroy a replacement that will never start; the next tick tries another offer."""
-    await _destroy_quietly(client, new_id, logger)
+    await _destroy_or_retry(client, new_id)
     failed = [int(o) for o in status.get("replacementFailedOffers") or []]
     if status.get("rolloverOfferId") is not None:
         failed.append(int(status["rolloverOfferId"]))
@@ -754,11 +1076,7 @@ async def _finish_rollover(
                                        new_state.start_failure, logger)
         return
 
-    stored = status.get("rolloverRequireHealthy")
-    if stored is not None:
-        require_healthy = bool(stored)
-    else:
-        require_healthy = cfg.require_healthy if cfg is not None else True
+    require_healthy = _requires_healthy(status, cfg)
     hc = HealthCheckConfig.from_spec(spec)
     health_gated = require_healthy and hc is not None
     ready, new_external = await _replacement_ready(
@@ -771,22 +1089,7 @@ async def _finish_rollover(
 
     if not ready and old_state is not None:
         if reason == REASON_BLUE_GREEN:
-            timeout = UpdateStrategy.from_spec(spec).timeout_seconds
-            elapsed = seconds_since(status.get("rolloverLaunchTime"))
-            if elapsed is not None and elapsed > timeout:
-                logger.warning(
-                    "Blue-green replacement %s not ready after %.0fs; aborting, keeping %s",
-                    new_id, elapsed, old_id,
-                )
-                await _destroy_quietly(client, new_id, logger)
-                patch.status["blueGreenFailedTemplate"] = status.get(
-                    "rolloverResolvedTemplate"
-                )
-                patch.status["message"] = (
-                    f"Blue-green update aborted: replacement {new_id} not healthy "
-                    f"within {timeout}s; still serving {old_id}"
-                )
-                _clear_rollover(patch)
+            await _abort_if_timed_out(spec, status, patch, client, new_id, logger)
         return  # old still alive; keep waiting for the replacement
 
     if old_state is not None and old_id is not None:
@@ -798,7 +1101,57 @@ async def _finish_rollover(
             old_id, new_id,
         )
 
-    patch.status["instanceId"] = new_id
+    _promote_replacement(
+        status, patch, new_state, reason, external=new_external, healthy=ready and health_gated
+    )
+
+
+def _requires_healthy(status: dict[str, Any], cfg: RolloverConfig | None) -> bool:
+    """The gate the replacement was launched with, else the current rollover spec."""
+    stored = status.get("rolloverRequireHealthy")
+    if stored is not None:
+        return bool(stored)
+    return cfg.require_healthy if cfg is not None else True
+
+
+async def _abort_if_timed_out(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    client: VastClient,
+    new_id: int,
+    logger: logging.Logger,
+) -> None:
+    """Give up a blue-green replacement that missed updateStrategy.timeoutSeconds."""
+    timeout = UpdateStrategy.from_spec(spec).timeout_seconds
+    elapsed = seconds_since(status.get("rolloverLaunchTime"))
+    if elapsed is None or elapsed <= timeout:
+        return
+    old_id = status.get("instanceId")
+    logger.warning(
+        "Blue-green replacement %s not ready after %.0fs; aborting, keeping %s",
+        new_id, elapsed, old_id,
+    )
+    await _destroy_or_retry(client, new_id)
+    patch.status["blueGreenFailedTemplate"] = status.get("rolloverResolvedTemplate")
+    patch.status["message"] = (
+        f"Blue-green update aborted: replacement {new_id} not healthy "
+        f"within {timeout}s; still serving {old_id}"
+    )
+    _clear_rollover(patch)
+
+
+def _promote_replacement(
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    state: InstanceState,
+    reason: str,
+    *,
+    external: int | None,
+    healthy: bool,
+) -> None:
+    """Make the replacement the serving rental in status."""
+    patch.status["instanceId"] = state.id
     patch.status["offerId"] = status.get("rolloverOfferId")
     patch.status["hostId"] = status.get("rolloverHostId")
     patch.status["machineId"] = status.get("rolloverMachineId")
@@ -807,17 +1160,17 @@ async def _finish_rollover(
     patch.status["replacementFailedOffers"] = []
     patch.status["resolvedOrder"] = status.get("rolloverResolvedOrder")
     patch.status["lastLaunchTime"] = status.get("rolloverLaunchTime")
-    patch.status["phase"] = _phase_from_status(new_state.status)
-    patch.status["publicIp"] = new_state.public_ip
-    patch.status["sshPort"] = new_state.ssh_port
-    patch.status["workerHealthy"] = True if ready and health_gated else None
+    patch.status["phase"] = _phase_from_status(state.status)
+    patch.status["publicIp"] = state.public_ip
+    patch.status["sshPort"] = state.ssh_port
+    patch.status["workerHealthy"] = True if healthy else None
     patch.status["healthFailureCount"] = 0
-    patch.status["healthExternalPort"] = new_external
+    patch.status["healthExternalPort"] = external
     if reason == REASON_BLUE_GREEN:
-        patch.status["message"] = f"Blue-green update complete: now serving instance {new_id}"
+        patch.status["message"] = f"Blue-green update complete: now serving instance {state.id}"
         patch.status["blueGreenFailedTemplate"] = None
     else:
-        patch.status["message"] = f"Rolled over to instance {new_id} before rental expiry"
+        patch.status["message"] = f"Rolled over to instance {state.id} before rental expiry"
     _clear_rollover(patch)
 
 
@@ -879,7 +1232,7 @@ async def probe_health(
     a probe costs one HTTP GET to the worker and zero Vast.ai API calls.
     """
     hc = HealthCheckConfig.from_spec(spec)
-    if hc is None or not status.get("instanceId"):
+    if hc is None or not (status.get("instanceId") or status.get("observedInstanceId")):
         return
     await _probe_worker(hc, status, patch, logger)
 
@@ -914,7 +1267,10 @@ async def _probe_worker(
 
     external = int(status.get("healthExternalPort") or hc.port)
     url = hc.url(str(public_ip), external)
+    probed = status.get("instanceId")
     healthy, detail = await probe(url, timeout_seconds=hc.timeout_seconds)
+    if status.get("instanceId") != probed:
+        return  # kopf's status is live: the worker was replaced meanwhile
 
     patch.status["lastHealthProbeTime"] = now.isoformat()
     if healthy:

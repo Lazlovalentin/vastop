@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from tests.fake_k8s import OpenJournal
 from vastai_operator.vast_client import Offer, OfferFilters
 
 
@@ -325,7 +326,7 @@ async def test_launcher_forwards_bid_price(monkeypatch: pytest.MonkeyPatch) -> N
     created: list[dict[str, Any]] = []
 
     class _FakeClient:
-        def __init__(self, api_key: str) -> None: ...
+        def __init__(self, api_key: str, owner_uid: str | None = None) -> None: ...
 
         async def create_instance(self, **kwargs: Any) -> int:
             created.append(kwargs)
@@ -351,7 +352,7 @@ async def test_launcher_forwards_bid_price(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(launcher, "resolve_api_key", lambda spec, ns: "k")
 
     result = await launcher.launch_instance(
-        {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}}, "default"
+        {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}}, "default", journal=OpenJournal()
     )
     assert result.instance_id == 555
     assert created[0]["bid_price_per_hour"] == 0.2
@@ -364,7 +365,7 @@ async def test_launcher_no_bid_for_on_demand(monkeypatch: pytest.MonkeyPatch) ->
     created: list[dict[str, Any]] = []
 
     class _FakeClient:
-        def __init__(self, api_key: str) -> None: ...
+        def __init__(self, api_key: str, owner_uid: str | None = None) -> None: ...
 
         async def create_instance(self, **kwargs: Any) -> int:
             created.append(kwargs)
@@ -389,6 +390,45 @@ async def test_launcher_no_bid_for_on_demand(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(launcher, "resolve_api_key", lambda spec, ns: "k")
 
     await launcher.launch_instance(
-        {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}}, "default"
+        {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}}, "default", journal=OpenJournal()
     )
     assert created[0]["bid_price_per_hour"] is None
+
+
+# ---------- failures and handler wiring ----------
+
+
+async def test_failed_search_is_reported_and_retried(
+    monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
+) -> None:
+    import kopf
+
+    from vastai_operator.handlers import order
+    from vastai_operator.vast_client import VastAPIError, VastClient
+
+    async def _down(self: VastClient, filters: OfferFilters) -> list[Offer]:
+        raise VastAPIError("search_offers failed: 502")
+
+    monkeypatch.setattr(VastClient, "search_offers", _down)
+    with pytest.raises(kopf.TemporaryError, match="502"):
+        await order.on_create(spec={}, patch=patch_obj, namespace="ns",
+                              logger=logging.getLogger("t"))
+    assert patch_obj.status["phase"] == "Failed"
+
+
+async def test_spec_change_searches_again(
+    monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
+) -> None:
+    from vastai_operator.handlers import order
+    from vastai_operator.vast_client import VastClient
+
+    async def _none(self: VastClient, filters: OfferFilters) -> list[Offer]:
+        return []
+
+    monkeypatch.setattr(VastClient, "search_offers", _none)
+    spec = {"rental": {"type": "interruptible", "fallbackToOnDemand": True}}
+    await order.on_update(spec=spec, patch=patch_obj, namespace="ns",
+                          logger=logging.getLogger("t"))
+    assert patch_obj.status["phase"] == "NoMatch"
+    assert patch_obj.status["fellBackToOnDemand"] is False
+    assert patch_obj.status["rentalTypeInUse"] == "interruptible"

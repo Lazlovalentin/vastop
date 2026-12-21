@@ -224,7 +224,7 @@ class FakeVast:
 
         server = ThreadingHTTPServer((self.worker_bind, 0), _Health)
         port = server.server_address[1]
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
         self.workers[iid] = Worker(
             server=server, port=port, healthy=self.faults.new_instance_healthy
         )
@@ -322,9 +322,11 @@ class FakeVast:
             del self.templates[int(tid)]
             return 200
 
-    def record(self, method: str, path: str, body: Any) -> None:
+    def record(self, method: str, path: str, body: Any, caller: str) -> None:
         with self.lock:
-            self.calls.append({"t": time.time(), "method": method, "path": path, "body": body})
+            self.calls.append(
+                {"t": time.time(), "method": method, "path": path, "body": body, "caller": caller}
+            )
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -433,7 +435,8 @@ def make_handler(fake: FakeVast) -> type[BaseHTTPRequestHandler]:
                 if not self.headers.get("Authorization", "").startswith("Bearer "):
                     self._send(401, {"success": False, "msg": "no api key"})
                     return
-                fake.record(method, path, body)
+                # The (dummy) API key tells operator processes apart in HA tests.
+                fake.record(method, path, body, self.headers["Authorization"][7:])
             try:
                 code, payload = dispatch(fake, method, path, query, body)
             except Exception as exc:  # surfaced to the client, never crash the server
@@ -560,7 +563,7 @@ def _admin(fake: FakeVast, method: str, path: str, body: Any) -> tuple[int, Any]
 def serve(fake: FakeVast, host: str = "0.0.0.0", port: int = 0) -> ThreadingHTTPServer:
     """Start the API in a daemon thread; returns the server (port in server_address)."""
     server = ThreadingHTTPServer((host, port), make_handler(fake))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     return server
 
 

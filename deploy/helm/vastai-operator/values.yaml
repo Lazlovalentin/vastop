@@ -1,10 +1,14 @@
 # Default values for vastai-operator.
 # Every block below mirrors the raw manifests in deploy/ but parameterised.
 
-# -- Number of operator replicas. Keep at 1 — kopf peering is not configured,
-# so a second replica would double every reconcile. strategy is forced to
-# Recreate for the same reason.
+# -- Number of operator replicas. One is active (it holds a Lease in the release
+# namespace), the others stand by and take over within about 30 seconds.
 replicaCount: 1
+
+# -- Deployment strategy. Keep Recreate for the upgrade to 0.6: operators up to
+# 0.5 do not know the Lease and would work next to the new pod. Afterwards
+# RollingUpdate is safe.
+strategyType: Recreate
 
 image:
   repository: ghcr.io/lazlovalentin/vastop

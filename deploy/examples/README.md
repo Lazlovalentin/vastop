@@ -33,6 +33,7 @@ Numbered manifests demonstrating each CRD and common usage patterns.
 | `29-instance-self-heal.yaml` | `restartPolicy: Always` — the instance replaces its own rental when it is lost, unhealthy, or stopped past the grace period. |
 | `27-envvar-template.yaml` | Account-level env var composed from a template — $(VAR) placeholders filled from Secrets. |
 | `30-regional-orders.yaml` | US East / US West / EU Orders with `placement` (region preset, preferred states, unknown-location reject, host spread, fallback region, budget) and a group with `maxSurge`. |
+| `40-observe-only.yaml` | `managementPolicy: ObserveOnly` with `externalInstanceId` — mirror a rental made by hand, never change or destroy it. |
 | `28-instance-blue-green.yaml` | Blue-green update on ref/template change — new rental health-gated via public IP before the old one is destroyed. |
 
 > **Health probing needs an exposed port.** `17`/`18` reference a template only

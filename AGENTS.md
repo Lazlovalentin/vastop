@@ -149,6 +149,7 @@ vastai-operator run --standalone --all-namespaces --verbose
 # Tests (pytest-asyncio in auto mode; see pyproject.toml)
 pytest
 pytest tests/test_handlers.py::test_instance_on_create_resolves_refs_and_launches
+pytest --cov   # line + branch coverage; fails under 96% (CI runs this)
 
 # Lint + types
 ruff check src tests
@@ -168,7 +169,7 @@ trivy image --ignore-unfixed --ignorefile .trivyignore.yaml vastai-operator:dev
 # Static analysis (SonarQube). Needs a server + token; run a throwaway local one:
 #   docker run -d --name sq -p 9000:9000 -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true sonarqube:community
 # Then generate coverage and scan (config in sonar-project.properties):
-pytest --cov=vastai_operator --cov-report=xml:coverage.xml
+pytest --cov --cov-report=xml:coverage.xml
 sonar-scanner -Dsonar.host.url=http://localhost:9000 -Dsonar.token=<TOKEN>
 ```
 
@@ -333,6 +334,25 @@ required before changing behavior:
     counts launched children plus distinct free offers: a rented offer leaves
     the search.
 
+5k. **`leadership.py`** — `start()` runs in kopf's startup activity and returns
+    only when this process holds the Lease; kopf watches nothing before
+    that, so a standby is idle. A thread renews; on loss the process exits
+    with 1 (`os._exit`, no cleanup). `guard()` re-reads the Lease and is
+    called by `VastClient._run_write` before and after every Vast.ai write.
+    Off when no lease namespace is known (tests, `kopf run` on a laptop).
+
+5l. **`operations.py`** — durable intent. `exclusive(ref, patch)` runs the
+    create/update/delete/sync handlers and the alert recreate of one object
+    one at a time, gives them a snapshot of the live object, and stores
+    `patch.status` before the next one starts. `Journal.open` re-reads the live
+    object (uid, deletion, ObserveOnly, pending operation, ids moved on) and
+    the account inventory; `Journal.begin` writes `status.operation` with a
+    resourceVersion compare-and-swap; the status patch with the new id also
+    sets `operation: None`. `settle` adopts, waits (`OperationPending`),
+    blocks (`OperationBlocked`) or drops the record. `serving_status` /
+    `replacement_status` build the status for the handler, VastAlert and
+    adoption alike. `labels.py` holds the rental label format.
+
 5h. **`placement.py`** — kopf-free region/country/subdivision rules for
     `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`
     returns accepted (best-first), rejection counts and the region used.
@@ -451,6 +471,11 @@ and is set directly by the handler.
   `_seed_cr` (pass `instance_spec_extra` for healthCheck/rollover), mutate
   `FakeVast` (`reclaim`/`outbid`/`add_offer`/`remove_offer`/`set_expiry`/
   `set_ports`), then `_tick_*` in the order the real timers would fire.
+- `tests/fake_k8s.py` is the CustomObjectsApi double with uid and
+  resourceVersion checks; `tests/test_operations.py` drives the handlers with
+  it and the real SDK against fakevast (`run(..., crash=True)` drops the
+  status patch). `tests/e2e_kind/test_o04_ha.py` starts two operator processes
+  and uses SIGKILL/SIGSTOP; it scales the in-cluster operator to 0.
 - `tests/fakevast/` is a stdlib HTTP fake of the Vast.ai API (offers,
   bundles search, asks create, instances, templates, secrets) with an admin
   API for fault injection (`/_admin/faults/`: create status/delay, boot time,
@@ -472,6 +497,22 @@ and is set directly by the handler.
 
 ## Things that will bite you
 
+- **Every create goes through a `Journal`, every destroy through a client with
+  `owner_uid`.** `launch_instance` requires `journal`; `VastClient` without
+  `owner_uid` refuses `destroy_instance`. New Vast.ai writes must use
+  `_run_write`, never `_run`, and let `NotLeaderError` through: it is not a
+  `VastAPIError`, because "refused" would mean "nothing was rented".
+- **Never decide on kopf's `status` across an `await`.** In timers it is a live
+  view: another handler's write shows up in the middle of a tick, and kopf
+  applies a patch only after the handler returned. Work inside
+  `operations.exclusive` and use the snapshot it yields.
+- **Check that a launch is allowed before the destroy** (`_check_launchable`).
+  A launch refused after the destroy leaves no serving rental.
+- **Never clear `status.operation` through the kopf patch alone.** `settle`
+  removes an abandoned record on the API server itself, because the launch
+  that follows re-reads the live object and refuses while it is there.
+- **No CRD default for `managementPolicy`.** A default would appear in the
+  diff of every existing object after the CRD upgrade.
 - **Kopf finalizer.** `settings.persistence.finalizer = "vast.ai/instance-finalizer"`
   is set in `handlers/__init__.py`. If you change the finalizer string,
   existing CRs in clusters will be stuck until manually patched.

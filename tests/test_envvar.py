@@ -807,3 +807,81 @@ def test_chunked_layout_spends_no_slot_on_a_counter() -> None:
     )
     assert len(entries) == count
     assert not any(k.endswith("_CHUNKS") for k in entries)
+
+
+# ---------- Vast.ai failures ----------
+
+
+@pytest.fixture
+def broken(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Names of the client methods that fail."""
+    from vastai_operator.vast_client import VastAPIError
+
+    calls: dict[str, list[Any]] = {"create": [], "update": [], "delete": []}
+    client = _fake_client(monkeypatch, calls)
+    failing: set[str] = set()
+    for method in ("create_env_var", "update_env_var", "delete_env_var", "list_env_vars"):
+        real = getattr(client, method)
+
+        async def _call(self: Any, *a: Any, _m: str = method, _real: Any = real) -> Any:
+            if _m in failing:
+                raise VastAPIError(f"{_m} failed: 502")
+            return await _real(self, *a)
+
+        monkeypatch.setattr(client, method, _call)
+    return failing
+
+
+SYNCED = {"phase": "Ready", "vastKey": "A", "chunkCount": 0, "valueHash": _hash("old")}
+
+
+@pytest.mark.parametrize(
+    ("handler", "failing", "extra"),
+    [
+        ("on_create", "create_env_var", {}),
+        ("on_update", "update_env_var", {"status": SYNCED}),
+        ("on_update", "delete_env_var", {"status": SYNCED | {"vastKey": "OLD"}}),
+        ("reconcile", "create_env_var", {"status": SYNCED}),
+    ],
+)
+async def test_failed_write_is_reported_and_retried(
+    broken: set[str], handler: str, failing: str, extra: dict[str, Any]
+) -> None:
+    import kopf
+
+    from vastai_operator.handlers import envvar
+
+    broken.add(failing)
+    patch = _Patch()
+    with pytest.raises(kopf.TemporaryError, match=failing):
+        await getattr(envvar, handler)(
+            spec={"key": "A", "value": "new"}, patch=patch, namespace="ns", name="a",
+            logger=logging.getLogger("test"), **extra,
+        )
+    assert patch.status["phase"] == "Failed"
+    assert "valueHash" not in patch.status, "the old value is still what was pushed"
+
+
+async def test_reconcile_waits_for_create_and_survives_a_listing_error(broken: set[str]) -> None:
+    from vastai_operator.handlers import envvar
+
+    broken.add("list_env_vars")
+    for status in ({"phase": "Pending"}, SYNCED):
+        patch = _Patch()
+        await envvar.reconcile(
+            spec={"key": "A", "value": "new"}, status=status, patch=patch, namespace="ns",
+            name="a", logger=logging.getLogger("test"),
+        )
+        assert patch.status == {}
+
+
+async def test_reconcile_clears_a_stale_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vastai_operator.handlers import envvar
+
+    _fake_client(monkeypatch, {"existing_response": [{"A": "***"}]})
+    patch = _Patch()
+    await envvar.reconcile(
+        spec={"key": "A", "value": "old"}, status=SYNCED | {"phase": "Failed"}, patch=patch,
+        namespace="ns", name="a", logger=logging.getLogger("test"),
+    )
+    assert patch.status == {"phase": "Ready"}

@@ -29,7 +29,7 @@ jobs:
           python-version: "3.14"
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
-      - run: pytest -q
+      - run: pytest -q --cov
 
   image:
     needs: test

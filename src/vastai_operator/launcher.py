@@ -10,6 +10,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from .leadership import NotSentError
+from .operations import Journal, rental_record
 from .resolver import (
     OrderPick,
     TemplateSpec,
@@ -60,6 +62,8 @@ def _merge_env(template: TemplateSpec, spec: dict[str, Any]) -> dict[str, str]:
 async def launch_instance(
     spec: dict[str, Any],
     namespace: str,
+    *,
+    journal: Journal,
     exclude_offers: set[int] | frozenset[int] = frozenset(),
     avoid_offers: set[int] | frozenset[int] = frozenset(),
     exclude_hosts: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
@@ -73,6 +77,9 @@ async def launch_instance(
     cheapest is tried, up to MAX_OFFER_ATTEMPTS. Any other failure stops at
     once: after a 5xx or a timeout the rental may exist, and trying another
     offer could pay for two.
+
+    ``journal`` stores the intent before each create, so a launch whose
+    result got lost is found again instead of being repeated.
 
     Caller is responsible for writing the returned IDs onto the owning
     VastInstance status (via kopf patch or CustomObjectsApi).
@@ -94,14 +101,20 @@ async def launch_instance(
     )
 
     api_key = resolve_api_key(spec, namespace)
-    client = VastClient(api_key=api_key)
+    client = VastClient(api_key=api_key, owner_uid=journal.ref.uid)
+    await journal.open(client)
     refusals: list[str] = []
     for pick in candidates[:MAX_OFFER_ATTEMPTS]:
+        label = await journal.begin(rental_record(template, pick))
         try:
-            instance_id = await _create(client, template, spec, pick)
+            instance_id = await _create(client, template, spec, pick, label)
+        except NotSentError:
+            await journal.not_sent()
+            raise
         except VastAPIError as exc:
             if not exc.rejected:
                 raise LaunchError(f"Vast.ai create failed: {exc}") from exc
+            await journal.rejected()
             logger.warning("Offer %s refused (%s); trying the next one", pick.offer_id, exc)
             refusals.append(f"offer {pick.offer_id}: {exc}")
             continue
@@ -123,10 +136,12 @@ async def launch_instance(
 
 
 async def _create(
-    client: VastClient, template: TemplateSpec, spec: dict[str, Any], pick: OrderPick
+    client: VastClient, template: TemplateSpec, spec: dict[str, Any], pick: OrderPick,
+    label: str,
 ) -> int:
     return await client.create_instance(
         offer_id=pick.offer_id,
+        label=label,
         # Always send the image/onstart even when launching by template
         # hash: the SDK serializes missing values as JSON null, and the
         # Vast.ai backend takes the payload over the template, so a null

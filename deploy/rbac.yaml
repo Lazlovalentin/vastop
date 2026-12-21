@@ -63,3 +63,28 @@ subjects:
   - kind: ServiceAccount
     name: vastai-operator
     namespace: vastai-operator-system
+---
+# Leader election: the Lease that decides which replica is active.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vastai-operator
+  namespace: vastai-operator-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vastai-operator
+  namespace: vastai-operator-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vastai-operator
+subjects:
+  - kind: ServiceAccount
+    name: vastai-operator
+    namespace: vastai-operator-system

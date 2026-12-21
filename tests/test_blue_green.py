@@ -37,6 +37,9 @@ class _Client:
     async def get_instance(self, instance_id: int) -> InstanceState | None:
         return self.instances.get(instance_id)
 
+    async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+        return []
+
     async def destroy_instance(self, instance_id: int) -> None:
         self.destroyed.append(instance_id)
         self.instances.pop(instance_id, None)
@@ -107,7 +110,7 @@ async def test_ref_change_launches_green_without_destroying_blue(
     from vastai_operator.handlers import instance
 
     client = _Client({1111: _state(1111)})
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
 
     async def _launch(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
         return _result()
@@ -115,9 +118,9 @@ async def test_ref_change_launches_green_without_destroying_blue(
     monkeypatch.setattr(instance, "launch_instance", _launch)
     patch = _Patch()
     diff = [kopf.DiffItem(operation="change", field=("spec", "templateRef", "name"), old="a", new="t")]
-    await instance.on_update(
+    await instance._update(
         spec=BG_SPEC, status={"instanceId": 1111}, diff=diff, patch=patch,
-        namespace="default", logger=logger,
+        ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == []
     assert "instanceId" not in patch.status  # blue still current
@@ -131,7 +134,7 @@ async def test_ref_change_replaces_stale_in_flight_green(
     from vastai_operator.handlers import instance
 
     client = _Client({1111: _state(1111), 2222: _state(2222)})
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
 
     async def _launch(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
         return _result(3333)
@@ -139,9 +142,10 @@ async def test_ref_change_replaces_stale_in_flight_green(
     monkeypatch.setattr(instance, "launch_instance", _launch)
     patch = _Patch()
     diff = [kopf.DiffItem(operation="change", field=("spec", "orderRef", "name"), old="a", new="o")]
-    await instance.on_update(
-        spec=BG_SPEC, status=_in_flight(), diff=diff, patch=patch,
-        namespace="default", logger=logger,
+    await instance._update(
+        spec=BG_SPEC, status={**_in_flight(), "rolloverResolvedOrder": "a@1#54"},
+        diff=diff, patch=patch,
+        ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == [2222]
     assert patch.status["rolloverInstanceId"] == 3333
@@ -154,7 +158,7 @@ async def test_drift_launches_green_and_keeps_blue(monkeypatch: pytest.MonkeyPat
     from vastai_operator.handlers import instance
 
     client = _Client({1111: _state(1111)})
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
     monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
     monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
 
@@ -163,9 +167,9 @@ async def test_drift_launches_green_and_keeps_blue(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(instance, "launch_instance", _launch)
     patch = _Patch()
-    await instance.sync_status(
+    await instance._sync(
         spec=BG_SPEC, status={"instanceId": 1111, "resolvedTemplate": "t@1"},
-        patch=patch, namespace="default", logger=logger,
+        patch=patch, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == []
     assert patch.status["rolloverInstanceId"] == 2222
@@ -176,7 +180,7 @@ async def test_drift_skips_template_that_already_failed(monkeypatch: pytest.Monk
     from vastai_operator.handlers import instance
 
     client = _Client({1111: _state(1111)})
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
     monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
     monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
 
@@ -185,10 +189,10 @@ async def test_drift_skips_template_that_already_failed(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(instance, "launch_instance", _boom)
     patch = _Patch()
-    await instance.sync_status(
+    await instance._sync(
         spec=BG_SPEC,
         status={"instanceId": 1111, "resolvedTemplate": "t@1", "blueGreenFailedTemplate": "t@2"},
-        patch=patch, namespace="default", logger=logger,
+        patch=patch, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert "rolloverInstanceId" not in patch.status
 
@@ -208,7 +212,7 @@ async def test_green_promoted_after_public_ip_health_passes(
     # No spec.rollover: blue-green must finish without pre-expiry config.
     await instance._maybe_rollover(
         spec=BG_SPEC, status=_in_flight(), patch=patch, state=_state(1111),
-        client=client, namespace="default", logger=logger,
+        client=client, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert seen == ["http://5.6.7.8:41000/healthz"]
     assert client.destroyed == [1111]
@@ -227,7 +231,7 @@ async def test_blue_kept_while_green_unhealthy(monkeypatch: pytest.MonkeyPatch) 
     patch = _Patch()
     await instance._maybe_rollover(
         spec=BG_SPEC, status=_in_flight(launched_ago=60), patch=patch, state=_state(1111),
-        client=client, namespace="default", logger=logger,
+        client=client, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == []
     assert patch.status == {}
@@ -241,7 +245,7 @@ async def test_green_aborted_after_timeout(monkeypatch: pytest.MonkeyPatch) -> N
     patch = _Patch()
     await instance._maybe_rollover(
         spec=BG_SPEC, status=_in_flight(launched_ago=700), patch=patch, state=_state(1111),
-        client=client, namespace="default", logger=logger,
+        client=client, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == [2222]  # green killed, blue untouched
     assert "instanceId" not in patch.status
@@ -278,7 +282,7 @@ async def test_green_that_cannot_start_is_dropped_and_retried(
     patch = _Patch()
     await instance._maybe_rollover(
         spec=BG_SPEC, status=_in_flight(launched_ago=60), patch=patch, state=_state(1111),
-        client=client, namespace="default", logger=logger,
+        client=client, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == [2222], "only the stuck green is destroyed"
     assert patch.status["rolloverInstanceId"] is None
@@ -294,7 +298,7 @@ async def test_green_start_failures_stop_after_three(monkeypatch: pytest.MonkeyP
     patch = _Patch()
     await instance._maybe_rollover(
         spec=BG_SPEC, status=_in_flight() | {"replacementFailedOffers": [53, 54]},
-        patch=patch, state=_state(1111), client=client, namespace="default", logger=logger,
+        patch=patch, state=_state(1111), client=client, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert patch.status["blueGreenFailedTemplate"] == "t@2"
     assert patch.status["replacementFailedOffers"] == []
@@ -312,7 +316,7 @@ async def test_next_green_avoids_failed_offers(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(instance, "launch_instance", _launch)
     await instance._start_replacement(
         BG_SPEC, {"instanceId": 1111, "offerId": 50, "replacementFailedOffers": [55]},
-        _Patch(), "default",
+        _Patch(), instance.Ref("default", "inst", "uid-1"),
         instance.Replacement("BlueGreen", True, "Blue-green update"),
     )
     assert {50, 55} <= seen["exclude_offers"]
@@ -327,7 +331,7 @@ async def _drift_tick(monkeypatch: pytest.MonkeyPatch, siblings: list[dict[str, 
     from vastai_operator.handlers import instance
 
     client = _Client({1111: _state(1111)})
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
     monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
     monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
     monkeypatch.setattr(surge, "_list_siblings", lambda ns, g: siblings)
@@ -338,10 +342,10 @@ async def _drift_tick(monkeypatch: pytest.MonkeyPatch, siblings: list[dict[str, 
 
     monkeypatch.setattr(instance, "launch_instance", _launch)
     patch = _Patch()
-    await instance.sync_status(
+    await instance._sync(
         spec={**BG_SPEC, "surge": {"group": "grp", "maxSurge": 1}},
         status={"instanceId": 1111, "resolvedTemplate": "t@1"},
-        patch=patch, namespace="default", logger=logger, name=name,
+        patch=patch, ref=instance.Ref("default", name, "uid-1"), logger=logger,
     )
     return patch
 
@@ -380,7 +384,7 @@ async def test_failed_replacement_launch_returns_the_slot(monkeypatch: pytest.Mo
 
     surge.reset()
     client = _Client({1111: _state(1111)})
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
     monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
     monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
     monkeypatch.setattr(surge, "_list_siblings", lambda ns, g: [])
@@ -391,10 +395,10 @@ async def test_failed_replacement_launch_returns_the_slot(monkeypatch: pytest.Mo
     monkeypatch.setattr(instance, "launch_instance", _fail)
     patch = _Patch()
     # A failed green launch must not stop the tick: blue keeps being mirrored.
-    await instance.sync_status(
+    await instance._sync(
         spec={**BG_SPEC, "surge": {"group": "grp", "maxSurge": 1}},
         status={"instanceId": 1111, "resolvedTemplate": "t@1"},
-        patch=patch, namespace="default", logger=logger, name="grp-0",
+        patch=patch, ref=instance.Ref("default", "grp-0", "uid-1"), logger=logger,
     )
     assert "launch failed" in patch.status["replacementWait"]
     assert patch.status["phase"] == "Running"
@@ -425,10 +429,10 @@ async def test_first_launch_keeps_its_own_pin_and_skips_siblings(
         return _result()
 
     monkeypatch.setattr(instance, "launch_instance", _launch)
-    await instance.on_create(
+    await instance._create(
         spec={**BG_SPEC, "orderRef": {"name": "o", "offerId": 5},
               "surge": {"group": "grp", "maxSurge": 1, "spreadBy": ["hostId"]}},
-        patch=_Patch(), namespace="default", logger=logger, name="grp-0",
+        patch=_Patch(), ref=instance.Ref("default", "grp-0", "uid-1"), status={}, logger=logger,
     )
     assert seen["exclude_offers"] == {6}
     assert seen["exclude_hosts"] == {("hostId", 8)}

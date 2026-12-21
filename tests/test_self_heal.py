@@ -58,8 +58,8 @@ async def _tick_instance_keep_patch(world: FakeVast) -> BaseException | None:  #
     raised: BaseException | None = None
     try:
         await instance.sync_status(
-            spec=obj["spec"], status=obj.get("status", {}), patch=patch,
-            namespace=NS, logger=logger,
+            patch=patch,
+            namespace=NS, name="inst", uid="uid-inst", logger=logger,
         )
     except kopf.TemporaryError as exc:
         raised = exc
@@ -120,7 +120,7 @@ async def test_failed_drift_recreate_is_relaunched_by_a_later_tick(world: FakeVa
     await _tick_order(world)
     assert await _tick_instance_keep_patch(world) is not None
     assert first_id in world.destroyed
-    assert _inst(world)["status"]["instanceId"] is None
+    assert _inst(world)["status"].get("instanceId") is None
 
     # Still nothing to rent: the tick keeps trying instead of going quiet.
     assert await _tick_instance_keep_patch(world) is not None
@@ -150,13 +150,13 @@ async def test_drift_keeps_the_rental_when_destroy_fails(
     first_id = await _running(world)
     _new_template_version(world)
 
-    client = instance._client_for({}, NS)
+    client = instance._client_for({}, instance.Ref(NS, "inst", "uid-inst"))
 
     async def _boom(instance_id: int) -> None:
         raise VastAPIError("destroy_instance failed: 500")
 
     monkeypatch.setattr(client, "destroy_instance", _boom)
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: client)
 
     assert await _tick_instance_keep_patch(world) is not None
     assert _inst(world)["status"]["instanceId"] == first_id  # not orphaned
@@ -169,6 +169,7 @@ async def test_ref_change_launch_failure_does_not_raise(world: FakeVast) -> None
     await _tick_order(world)
 
     obj = _inst(world)
+    obj["status"]["resolvedTemplate"] = "old@1"
     patch = _Patch()
     diff = [("change", ("spec", "templateRef", "name"), "old", "tmpl")]
 
@@ -179,12 +180,12 @@ async def test_ref_change_launch_failure_does_not_raise(world: FakeVast) -> None
     # Must return normally: a raise would make kopf replay the diff and destroy
     # whatever the sync timer has relaunched in the meantime.
     await instance.on_update(
-        spec=obj["spec"], status=obj["status"], diff=[_D(d[1]) for d in diff],
-        patch=patch, namespace=NS, logger=logger,
+        diff=[_D(d[1]) for d in diff],
+        patch=patch, namespace=NS, name="inst", uid="uid-inst", logger=logger,
     )
     _apply(obj, patch)
     assert first_id in world.destroyed
-    assert obj["status"]["instanceId"] is None
+    assert obj["status"].get("instanceId") is None
 
 
 # ---------- restartPolicy: Always ----------
@@ -222,7 +223,7 @@ async def test_always_replaces_an_unhealthy_worker(world: FakeVast) -> None:  # 
     status = _inst(world)["status"]
     assert first_id in world.destroyed
     assert status["instanceId"] not in (None, first_id)
-    assert status["workerHealthy"] is None
+    assert status.get("workerHealthy") is None
     assert status["lastRestartReason"] == "worker unhealthy"
 
 

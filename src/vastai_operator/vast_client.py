@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -19,6 +20,10 @@ try:
     from vastai import VastAI  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - fallback to deprecated package name
     from vastai_sdk import VastAI  # type: ignore[import-not-found,no-redef]
+
+from . import leadership
+from .labels import owner_uid
+from .leadership import NotLeaderError, NotSentError
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +246,7 @@ class InstanceState:
     # What Vast.ai wants the instance to be. "stopped" while the container is
     # still loading means the host gave up on starting it.
     intended_status: str | None = None
+    label: str | None = None
 
     @property
     def start_failure(self) -> str | None:
@@ -286,6 +292,7 @@ class InstanceState:
             end_date=float(raw["end_date"]) if raw.get("end_date") else None,
             container_error=_container_error(raw),
             intended_status=str(raw["intended_status"]) if raw.get("intended_status") else None,
+            label=str(raw["label"]) if raw.get("label") else None,
         )
 
 
@@ -320,12 +327,23 @@ def args_for_onstart(onstart: str) -> list[str]:
     return ["sh", "-c", onstart]
 
 
+class NotOwnedError(VastAPIError):
+    """The rental belongs to another VastInstance; it must not be touched."""
+
+
+# Last inventory per API key: (monotonic time, rows).
+_inventory: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
 class VastClient:
     """Async-friendly facade over the synchronous Vast.ai SDK."""
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, owner_uid: str | None = None) -> None:
+        """``owner_uid`` is the VastInstance this client acts for; without it
+        the client cannot destroy rentals."""
         if not api_key:
             raise VastAPIError("Vast.ai API key is empty")
+        self._owner_uid = owner_uid
         self._api_key = api_key
         self._sdk = VastAI(api_key=api_key)
         self._once: Any = None
@@ -351,6 +369,24 @@ class VastClient:
 
     async def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _run_write(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """A call that changes the account: only the active operator may send it.
+
+        Checked again afterwards, so an operator that lost the lease during a
+        slow call does not record a result the new leader is settling.
+        """
+
+        def _guarded() -> Any:
+            try:
+                leadership.guard()
+            except NotLeaderError as exc:
+                raise NotSentError(str(exc)) from exc
+            result = fn(*args, **kwargs)
+            leadership.guard()
+            return result
+
+        return await asyncio.to_thread(_guarded)
 
     async def search_offers(self, filters: OfferFilters) -> list[Offer]:
         try:
@@ -382,12 +418,15 @@ class VastClient:
         runtype: str = "ssh",
         template_hash_id: str | None = None,
         bid_price_per_hour: float | None = None,
+        label: str | None = None,
     ) -> int:
         kwargs: dict[str, Any] = {
             "id": offer_id,
             "disk": disk_gb,
             "runtype": runtype,
         }
+        if label:
+            kwargs["label"] = label
         if bid_price_per_hour is not None:
             # Interruptible (bid) rental: the offer only runs while our bid
             # stays above the host's min_bid.
@@ -412,7 +451,9 @@ class VastClient:
             kwargs["extra"] = {"ssh_key": ssh_key}
 
         try:
-            raw = await self._run(self._sdk_once.create_instance, **kwargs)
+            raw = await self._run_write(self._sdk_once.create_instance, **kwargs)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             raise VastAPIError(
                 f"create_instance failed: {api_detail(exc)}", status_code=http_status(exc)
@@ -516,20 +557,22 @@ class VastClient:
                 "private": private,
             }
 
-            def _post() -> Any:
+            def _send() -> Any:
                 r = sdk_http.post("/template/", json_data=payload)
                 r.raise_for_status()
                 return r.json()
 
-            try:
-                raw = await self._run(_post)
-            except Exception as exc:
-                raise VastAPIError(f"create_template failed: {api_detail(exc)}") from exc
         else:
-            try:
-                raw = await self._run(self._sdk_once.create_template, **kwargs)
-            except Exception as exc:
-                raise VastAPIError(f"create_template failed: {api_detail(exc)}") from exc
+
+            def _send() -> Any:
+                return self._sdk_once.create_template(**kwargs)
+
+        try:
+            raw = await self._run_write(_send)
+        except NotLeaderError:
+            raise
+        except Exception as exc:
+            raise VastAPIError(f"create_template failed: {api_detail(exc)}") from exc
         if not isinstance(raw, dict):
             raise VastAPIError(f"create_template returned unexpected shape: {raw!r}")
         return raw
@@ -563,15 +606,24 @@ class VastClient:
             ) from exc
         return [r for r in rows or [] if isinstance(r, dict) and r.get("name") == name]
 
-    async def list_instances(self) -> list[dict[str, Any]]:
-        """Every rental on the account, raw rows (label, template hash, status)."""
+    async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+        """Every rental on the account, raw rows (label, template hash, status).
+
+        ``max_age`` accepts a listing another caller fetched that recently.
+        """
+        cached = _inventory.get(self._api_key)
+        if cached is not None and time.monotonic() - cached[0] < max_age:
+            return cached[1]
+        started = time.monotonic()
         try:
             rows = await self._run(self._sdk.show_instances)
         except Exception as exc:
             raise VastAPIError(
                 f"show_instances failed: {api_detail(exc)}", status_code=http_status(exc)
             ) from exc
-        return [r for r in rows or [] if isinstance(r, dict)]
+        listing = [r for r in rows or [] if isinstance(r, dict)]
+        _inventory[self._api_key] = (started, listing)
+        return listing
 
     async def update_template(
         self,
@@ -614,7 +666,9 @@ class VastClient:
             # offers.update_template wants docker_login_repo (just the registry token).
             kwargs["docker_login_repo"] = image_login.split(" ", 1)[0]
         try:
-            raw = await self._run(self._sdk.update_template, hash_id=hash_id, **kwargs)
+            raw = await self._run_write(self._sdk.update_template, hash_id=hash_id, **kwargs)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             raise VastAPIError(f"update_template failed: {api_detail(exc)}") from exc
         return raw if isinstance(raw, dict) else {}
@@ -633,7 +687,9 @@ class VastClient:
         else:
             kwargs["hash_id"] = hash_id
         try:
-            await self._run(self._sdk.delete_template, **kwargs)
+            await self._run_write(self._sdk.delete_template, **kwargs)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             if _is_not_found(exc):
                 logger.info("Vast.ai template %s already gone", hash_id or template_id)
@@ -643,7 +699,9 @@ class VastClient:
     async def create_env_var(self, name: str, value: str) -> dict[str, Any]:
         """Create an account-level Vast.ai env var (POST /secrets/)."""
         try:
-            raw = await self._run(self._sdk.create_env_var, name=name, value=value)
+            raw = await self._run_write(self._sdk.create_env_var, name=name, value=value)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             raise VastAPIError(f"create_env_var failed: {api_detail(exc)}") from exc
         return raw if isinstance(raw, dict) else {}
@@ -651,7 +709,9 @@ class VastClient:
     async def update_env_var(self, name: str, value: str) -> dict[str, Any]:
         """Update an existing account-level env var (PUT /secrets/)."""
         try:
-            raw = await self._run(self._sdk.update_env_var, name=name, value=value)
+            raw = await self._run_write(self._sdk.update_env_var, name=name, value=value)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             raise VastAPIError(f"update_env_var failed: {api_detail(exc)}") from exc
         return raw if isinstance(raw, dict) else {}
@@ -659,7 +719,9 @@ class VastClient:
     async def delete_env_var(self, name: str) -> None:
         """Delete an account-level env var (DELETE /secrets/). Idempotent."""
         try:
-            await self._run(self._sdk.delete_env_var, name=name)
+            await self._run_write(self._sdk.delete_env_var, name=name)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             if _is_not_found(exc):
                 logger.info("Vast.ai env var %s already gone", name)
@@ -675,8 +737,23 @@ class VastClient:
         return raw if isinstance(raw, dict) else {}
 
     async def destroy_instance(self, instance_id: int) -> None:
+        """Destroy a rental of this client's owner. An already gone one is fine.
+
+        A rental labelled for another VastInstance is refused. One without an
+        operator label is accepted: rentals from before 0.6 have none, and the
+        caller took the id from its own status.
+        """
+        if self._owner_uid is None:
+            raise NotOwnedError(f"no owner given for destroying instance {instance_id}")
+        state = await self.get_instance(instance_id)
+        # An empty answer is not proof that it is gone: DELETE anyway, a 404 is fine.
+        owner = owner_uid(state.label) if state is not None else None
+        if owner is not None and owner != self._owner_uid:
+            raise NotOwnedError(f"instance {instance_id} belongs to VastInstance uid {owner}")
         try:
-            await self._run(self._sdk.destroy_instance, id=instance_id)
+            await self._run_write(self._sdk.destroy_instance, id=instance_id)
+        except NotLeaderError:
+            raise
         except Exception as exc:
             if _is_not_found(exc):
                 logger.info("Instance %s already gone", instance_id)

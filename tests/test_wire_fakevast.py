@@ -61,7 +61,7 @@ def _asks(world: FakeVast) -> list[dict[str, Any]]:
 
 
 async def test_create_payload_matches_template(fake: FakeVast) -> None:
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     iid = await client.create_instance(
         offer_id=1,
         image="reg.example.com/w:v1",
@@ -100,7 +100,7 @@ async def test_template_round_trip_has_no_drift(fake: FakeVast) -> None:
         "private": True,
         "image_login": "reg.example.com robot pw",
     }
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     raw = await client.create_template(**kwargs)
     row = await client.get_template(raw["template"]["hash_id"])
     assert row is not None
@@ -116,7 +116,7 @@ async def test_slow_create_is_sent_once(fake: FakeVast, monkeypatch: pytest.Monk
     fake.faults.create_delay_seconds = 1.5
     fake.faults.create_delay_count = 5
 
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     with pytest.raises(VastAPIError) as err:
         await client.create_instance(
             offer_id=1,
@@ -135,7 +135,7 @@ async def test_slow_create_is_sent_once(fake: FakeVast, monkeypatch: pytest.Monk
 
 async def test_server_error_on_create_is_not_retried(fake: FakeVast) -> None:
     fake.faults.create_status = [503, 503, 503]
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     with pytest.raises(VastAPIError) as err:
         await client.create_instance(
             offer_id=1,
@@ -152,7 +152,7 @@ async def test_server_error_on_create_is_not_retried(fake: FakeVast) -> None:
 
 async def test_reads_are_still_retried(fake: FakeVast) -> None:
     fake.faults.show_status = [503]
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     await client.create_instance(
         offer_id=1,
         image="w:v1",
@@ -167,7 +167,7 @@ async def test_reads_are_still_retried(fake: FakeVast) -> None:
 
 
 async def test_taken_offer_is_a_rejection(fake: FakeVast) -> None:
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     await client.create_instance(
         offer_id=1, image="w:v1", disk_gb=10, env=None, onstart=None, ssh_key=None, runtype="args"
     )
@@ -185,13 +185,13 @@ async def test_taken_offer_is_a_rejection(fake: FakeVast) -> None:
 
 
 async def test_destroy_missing_instance_is_quiet(fake: FakeVast) -> None:
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     await client.destroy_instance(424242)
     assert await client.get_instance(424242) is None
 
 
 async def test_list_instances_returns_labels_and_hashes(fake: FakeVast) -> None:
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     await client.create_instance(
         offer_id=2, image="w:v1", disk_gb=10, env=None, onstart=None, ssh_key=None, runtype="args"
     )
@@ -202,7 +202,7 @@ async def test_list_instances_returns_labels_and_hashes(fake: FakeVast) -> None:
 
 async def test_args_runtype_command_line_starts(fake: FakeVast) -> None:
     """runtype=args + a multi-word onstart must reach docker as argv."""
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     iid = await client.create_instance(
         offer_id=1,
         image="w:v1",
@@ -228,12 +228,12 @@ async def test_args_runtype_with_onstart_and_argv_still_fails(fake: FakeVast) ->
         onstart_cmd="python3 /healthserver.py",
         args=["sh", "-c", "python3 /healthserver.py"],
     )
-    state = await VastClient(api_key="k").get_instance(1000)
+    state = await VastClient(api_key="k", owner_uid="uid-1").get_instance(1000)
     assert state is not None and state.container_error is not None
 
 
 async def test_args_runtype_template_onstart_is_cleared(fake: FakeVast) -> None:
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     raw = await client.create_template(
         name="t",
         image="w:v1",
@@ -266,7 +266,7 @@ async def test_args_runtype_without_argv_fails_like_vast(fake: FakeVast) -> None
     sdk.create_instance(
         id=1, image="w:v1", disk=10, runtype="args", onstart_cmd="python3 /healthserver.py"
     )
-    state = await VastClient(api_key="k").get_instance(1000)
+    state = await VastClient(api_key="k", owner_uid="uid-1").get_instance(1000)
     assert state is not None
     assert state.status == "created"
     assert state.container_error is not None
@@ -274,7 +274,7 @@ async def test_args_runtype_without_argv_fails_like_vast(fake: FakeVast) -> None
 
 
 async def test_ssh_runtype_sends_no_args(fake: FakeVast) -> None:
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     await client.create_instance(
         offer_id=1,
         image="w:v1",
@@ -321,7 +321,7 @@ async def test_search_asks_for_a_large_page(fake: FakeVast) -> None:
     short default page of the cheapest offers."""
     from vastai_operator.vast_client import SEARCH_LIMIT, OfferFilters
 
-    client = VastClient(api_key="k")
+    client = VastClient(api_key="k", owner_uid="uid-1")
     await client.search_offers(OfferFilters(countries=("US",)))
     searches = [c for c in fake.calls if c["path"].startswith("/api/v0/bundles")]
     assert searches, "no search request was sent"

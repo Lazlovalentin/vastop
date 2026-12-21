@@ -9,6 +9,8 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.fake_k8s import FakeK8s
+from vastai_operator import operations
 from vastai_operator.health import HealthCheckConfig, probe
 from vastai_operator.vast_client import InstanceState
 
@@ -85,8 +87,8 @@ class _FakeAsyncClient:
 
 async def test_probe_2xx_is_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-    _FakeAsyncClient.status_code = 200
-    _FakeAsyncClient.raise_error = None
+    monkeypatch.setattr(_FakeAsyncClient, "status_code", 200)
+    monkeypatch.setattr(_FakeAsyncClient, "raise_error", None)
     ok, detail = await probe("http://1.2.3.4:8080/healthz")
     assert ok is True
     assert "200" in detail
@@ -94,8 +96,8 @@ async def test_probe_2xx_is_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_probe_5xx_is_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-    _FakeAsyncClient.status_code = 503
-    _FakeAsyncClient.raise_error = None
+    monkeypatch.setattr(_FakeAsyncClient, "status_code", 503)
+    monkeypatch.setattr(_FakeAsyncClient, "raise_error", None)
     ok, detail = await probe("http://1.2.3.4:8080/healthz")
     assert ok is False
     assert "503" in detail
@@ -103,9 +105,8 @@ async def test_probe_5xx_is_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_probe_connect_error_is_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-    _FakeAsyncClient.raise_error = httpx.ConnectError("refused")
+    monkeypatch.setattr(_FakeAsyncClient, "raise_error", httpx.ConnectError("refused"))
     ok, detail = await probe("http://1.2.3.4:8080/healthz")
-    _FakeAsyncClient.raise_error = None
     assert ok is False
     assert "ConnectError" in detail
 
@@ -331,6 +332,9 @@ async def test_sync_status_persists_external_port(
     from vastai_operator.handlers import instance
 
     class _FakeClient:
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
+
         async def get_instance(self, instance_id: int) -> InstanceState:
             return InstanceState(
                 id=instance_id, status="running", public_ip="5.6.7.8",
@@ -340,9 +344,9 @@ async def test_sync_status_persists_external_port(
     def _no_template(ns: str, name: str) -> None:
         raise kopf.TemporaryError("no template in this test")
 
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: _FakeClient())
     monkeypatch.setattr(instance, "fetch_template", _no_template)
-    await instance.sync_status(
+    await instance._sync(
         spec={
             "templateRef": {"name": "t"},
             "orderRef": {"name": "o"},
@@ -350,7 +354,7 @@ async def test_sync_status_persists_external_port(
         },
         status={"instanceId": 7},
         patch=patch_obj,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logging.getLogger("t"),
     )
     assert patch_obj.status["healthExternalPort"] == 40123
@@ -436,7 +440,10 @@ async def test_recreate_destroys_old_instance_first(
     destroyed: list[int] = []
 
     class _FakeClient:
-        def __init__(self, api_key: str) -> None: ...
+        def __init__(self, api_key: str, owner_uid: str | None = None) -> None: ...
+
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
 
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
@@ -455,28 +462,21 @@ async def test_recreate_destroys_old_instance_first(
     monkeypatch.setattr(alert, "resolve_api_key", lambda spec, ns: "k")
     monkeypatch.setattr(alert, "launch_instance", _fake_launch)
 
-    patched: list[dict[str, Any]] = []
-
-    class _Custom:
-        def patch_namespaced_custom_object_status(self, **kwargs: Any) -> None:
-            patched.append(kwargs)
-
-    monkeypatch.setattr(alert, "_custom", lambda: _Custom())
+    k8s = FakeK8s()
+    obj = k8s.add("vastinstances", "vinst-1",
+                  spec={"templateRef": {"name": "t"}, "orderRef": {"name": "o"}},
+                  status={"instanceId": 123, "workerHealthy": False, "healthFailureCount": 3})
+    monkeypatch.setattr(operations, "_custom", lambda: k8s)
+    monkeypatch.setattr(alert, "_custom", lambda: k8s)
 
     new_id = await alert._do_recreate(
-        namespace="default",
-        instance_name="vinst-1",
-        instance_obj={
-            "spec": {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}},
-            "status": {"instanceId": 123, "workerHealthy": False},
-        },
+        namespace="default", instance_name="vinst-1", instance_obj=obj,
         logger=logging.getLogger("test"),
     )
     assert destroyed == [123]
     assert new_id == 999
-    body = patched[0]["body"]["status"]
-    assert body["workerHealthy"] is None
-    assert body["healthFailureCount"] == 0
+    assert obj["status"].get("workerHealthy") is None
+    assert obj["status"]["healthFailureCount"] == 0
 
 
 # ---------- Slack payload: logo + worker styles ----------

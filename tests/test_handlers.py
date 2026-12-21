@@ -8,6 +8,9 @@ from typing import Any
 import kopf
 import pytest
 
+from tests.fake_k8s import FakeK8s
+from vastai_operator import operations
+
 
 class _Patch:
     """Minimal stand-in for kopf.Patch supporting dict-like status access."""
@@ -65,10 +68,10 @@ async def test_instance_on_create_resolves_refs_and_launches(
         "orderRef": {"name": "order-a"},
         "envOverrides": {"EXTRA": "1"},
     }
-    result = await instance.on_create(
+    result = await instance._create(
         spec=spec,
         patch=patch_obj,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"), status={},
         logger=logging.getLogger("test"),
     )
     assert result == {"offerId": 999, "instanceId": 1234}
@@ -86,14 +89,19 @@ async def test_instance_on_delete_destroys(monkeypatch: pytest.MonkeyPatch) -> N
     destroyed: list[int] = []
 
     class _FakeClient:
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
+
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
 
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: _FakeClient())
+    k8s = FakeK8s()
+    k8s.add("vastinstances", "inst", metadata={"uid": "uid-1"}, status={"instanceId": 7})
+    monkeypatch.setattr(operations, "_custom", lambda: k8s)
     await instance.on_delete(
-        spec={},
-        status={"instanceId": 7},
-        namespace="default",
+        patch=_Patch(),
+        namespace="default", name="inst", uid="uid-1",
         logger=logging.getLogger("test"),
     )
     assert destroyed == [7]

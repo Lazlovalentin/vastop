@@ -18,7 +18,7 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import slack
+from .. import operations, slack
 from ..config import CONFIG
 from ..launcher import LaunchError, launch_instance, was_launched
 from ..resolver import resolve_api_key
@@ -28,6 +28,13 @@ from ..vast_client import VastAPIError, VastClient
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
 PLURAL = "vastalerts"
+OBSERVED_FIELDS = (
+    "lastObservedPhase",
+    "lastObservedInstanceId",
+    "lastObservedWorkerHealthy",
+    "lastObservedOperationBlocked",
+)
+NOTIFY_ONLY_EVENTS = {"WorkerHealthy", "OperationBlocked"}
 
 
 def _custom() -> k8s_client.CustomObjectsApi:
@@ -113,6 +120,14 @@ def _classify_event(
     cur_phase = status.get("phase")
     cur_id = status.get("instanceId")
 
+    # First: it needs a person, and the other events can hide it for good.
+    if (
+        status.get("operationBlocked")
+        and not prev.get("lastObservedOperationBlocked")
+        and "OperationBlocked" in enabled
+    ):
+        return "OperationBlocked"
+
     if cur_phase == "Failed":
         event = _classify_failed_phase(
             (status.get("message") or "").lower(), last_phase, enabled
@@ -187,8 +202,22 @@ async def _do_recreate(
     if instance_obj is None:
         logger.warning("Cannot recreate: VastInstance %s no longer exists", instance_name)
         return None
-    instance_spec = instance_obj.get("spec") or {}
-    instance_status = instance_obj.get("status") or {}
+    ref = operations.Ref(namespace, instance_name, str(instance_obj["metadata"]["uid"]))
+    observed = (instance_obj.get("status") or {}).get("instanceId")
+    async with operations.exclusive(ref) as live:
+        if live["status"].get("instanceId") != observed:
+            logger.info("VastInstance %s was already replaced; not recreating", instance_name)
+            return None
+        return await _recreate(ref, live["spec"], live["status"], logger)
+
+
+async def _recreate(
+    ref: operations.Ref,
+    instance_spec: dict[str, Any],
+    instance_status: dict[str, Any],
+    logger: logging.Logger,
+) -> int | None:
+    namespace, instance_name = ref.namespace, ref.name
 
     # One owner per relaunch. With restartPolicy: Always the VastInstance
     # controller replaces the rental itself, and an instance that lost its id
@@ -201,38 +230,43 @@ async def _do_recreate(
         logger.info("VastInstance %s relaunch is pending in its controller; not recreating", instance_name)
         return None
 
+    if operations.observe_only(instance_spec):
+        logger.info("VastInstance %s is ObserveOnly; not recreating", instance_name)
+        return None
+    if instance_status.get("operation") or instance_status.get("operationBlocked"):
+        logger.info("VastInstance %s has an unsettled launch; not recreating", instance_name)
+        return None
+
     # The old rental may still be running (e.g. WorkerUnhealthy fires while
     # the container is up). Destroy it first so we don't pay for two.
     old_id = instance_status.get("instanceId")
     if old_id:
+        client = VastClient(
+            api_key=resolve_api_key(instance_spec, namespace), owner_uid=ref.uid
+        )
+        await operations.Journal(ref, operations.SERVING, instance_status).open(client)
         try:
-            client = VastClient(api_key=resolve_api_key(instance_spec, namespace))
             await client.destroy_instance(int(old_id))
-            logger.info("Destroyed stale Vast.ai instance %s before recreate", old_id)
         except VastAPIError as exc:
-            logger.warning("Destroy of old instance %s failed: %s", old_id, exc)
+            # It may still be running; launching now would pay for two.
+            raise kopf.TemporaryError(f"Destroy before recreate failed: {exc}", delay=60) from exc
+        logger.info("Destroyed stale Vast.ai instance %s before recreate", old_id)
 
     try:
-        result = await launch_instance(instance_spec, namespace)
+        result = await launch_instance(
+            instance_spec, namespace,
+            journal=operations.Journal(ref, operations.SERVING, instance_status),
+        )
     except LaunchError as exc:
         raise kopf.TemporaryError(f"Recreate failed: {exc}", delay=60) from exc
 
-    body = {
-        "status": {
-            "instanceId": result.instance_id,
-            "offerId": result.offer_id,
-            "hostId": result.order.host_id,
-            "machineId": result.order.machine_id,
-            "phase": "Creating",
-            "resolvedTemplate": result.template.resolved_marker,
-            "resolvedTemplateHash": result.template.template_hash_id,
-            "resolvedOrder": result.order.resolved_marker,
-            "message": f"Recreated by VastAlert from offer {result.offer_id}",
-            "lastLaunchTime": dt.datetime.now(dt.UTC).isoformat(),
-            "workerHealthy": None,
-            "healthFailureCount": 0,
-        }
-    }
+    launched = operations.serving_status(
+        operations.rental_record(result.template, result.order),
+        result.instance_id,
+        dt.datetime.now(dt.UTC).isoformat(),
+    )
+    launched["message"] = f"Recreated by VastAlert from offer {result.offer_id}"
+    body = {"status": launched}
     _custom().patch_namespaced_custom_object_status(
         group=CONFIG.api_group,
         version=CONFIG.api_version,
@@ -298,6 +332,7 @@ async def watch(
     patch.status["lastObservedPhase"] = instance_status.get("phase")
     patch.status["lastObservedInstanceId"] = instance_status.get("instanceId")
     patch.status["lastObservedWorkerHealthy"] = instance_status.get("workerHealthy")
+    patch.status["lastObservedOperationBlocked"] = bool(instance_status.get("operationBlocked"))
 
     if event is None:
         patch.status["phase"] = "Watching"
@@ -334,23 +369,29 @@ async def _fire_actions(
     patch.status["lastEventTime"] = now_iso
     patch.status["message"] = f"Fired {event} for instance {instance_name}"
 
+    notify_error: Exception | None = None
     if bool(actions.get("notify", True)):
-        await _do_notify(
-            spec=spec,
-            namespace=namespace,
-            event=event,
-            instance_name=instance_name,
-            instance_obj=instance_obj,
-            logger=logger,
-        )
-        patch.status["lastNotifyTime"] = now_iso
-        patch.status["notifyCount"] = int(status.get("notifyCount") or 0) + 1
+        try:
+            await _do_notify(
+                spec=spec,
+                namespace=namespace,
+                event=event,
+                instance_name=instance_name,
+                instance_obj=instance_obj,
+                logger=logger,
+            )
+        except (kopf.TemporaryError, kopf.PermanentError) as exc:
+            notify_error = exc  # a broken Slack must not keep the worker down
+        else:
+            patch.status["lastNotifyTime"] = now_iso
+            patch.status["notifyCount"] = int(status.get("notifyCount") or 0) + 1
 
     # Every subscribed event is recreate-eligible except the WorkerHealthy
-    # recovery signal. Notably InstanceStopped: Vast.ai PAUSES outbid
-    # interruptible instances instead of destroying them, so spot keepalive
-    # alerts rely on recreate firing for Stopped.
-    if bool(actions.get("recreate", False)) and event != "WorkerHealthy":
+    # recovery signal and OperationBlocked, which needs a person. Notably
+    # InstanceStopped: Vast.ai PAUSES outbid interruptible instances instead of
+    # destroying them, so spot keepalive alerts rely on recreate firing for
+    # Stopped.
+    if bool(actions.get("recreate", False)) and event not in NOTIFY_ONLY_EVENTS:
         new_id = await _do_recreate(
             namespace=namespace,
             instance_name=instance_name,
@@ -361,3 +402,12 @@ async def _fire_actions(
             patch.status["lastRecreateTime"] = now_iso
             patch.status["recreateCount"] = int(status.get("recreateCount") or 0) + 1
             patch.status["lastObservedInstanceId"] = new_id
+
+    if notify_error is not None:
+        # Forget what was observed, so the next tick sees the same transition
+        # and notifies again. Always temporary: a permanent error would stop
+        # this timer for good.
+        for key in (*OBSERVED_FIELDS, "lastEventTime"):
+            patch.status.pop(key, None)
+        patch.status["message"] = f"{event}: notification failed: {notify_error}"
+        raise kopf.TemporaryError(str(notify_error), delay=60) from notify_error

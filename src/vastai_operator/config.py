@@ -4,6 +4,17 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+_IN_CLUSTER_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+
+
+def _lease_namespace() -> str:
+    """Where the leader Lease lives; empty outside a cluster unless set."""
+    configured = os.getenv("VAST_LEASE_NAMESPACE", "")
+    if configured or not _IN_CLUSTER_NAMESPACE.is_file():
+        return configured
+    return _IN_CLUSTER_NAMESPACE.read_text().strip()
 
 
 @dataclass(frozen=True)
@@ -21,6 +32,15 @@ class OperatorConfig:
     # How often a Ready template is read back from Vast.ai to catch drift or
     # an external delete.
     template_verify_seconds: float = 600.0
+    # How long a create without an answer may still show up on Vast.ai. Must
+    # exceed the SDK's 120s request timeout; only then is a launch repeated.
+    create_settle_seconds: float = 180.0
+    # Leader Lease. An empty namespace turns leader election off.
+    lease_namespace: str = ""
+    lease_name: str = "vastai-operator"
+    lease_duration_seconds: float = 30.0
+    lease_renew_deadline_seconds: float = 20.0
+    lease_retry_seconds: float = 5.0
     default_api_key_env: str = "VAST_API_KEY"
 
     @classmethod
@@ -31,6 +51,12 @@ class OperatorConfig:
             order_refresh_seconds=float(os.getenv("VAST_ORDER_REFRESH", "300")),
             health_probe_seconds=float(os.getenv("VAST_HEALTH_PROBE_INTERVAL", "24")),
             template_verify_seconds=float(os.getenv("VAST_TEMPLATE_VERIFY_INTERVAL", "600")),
+            create_settle_seconds=float(os.getenv("VAST_CREATE_SETTLE_SECONDS", "180")),
+            lease_namespace=_lease_namespace(),
+            lease_name=os.getenv("VAST_LEASE_NAME", "vastai-operator"),
+            lease_duration_seconds=float(os.getenv("VAST_LEASE_DURATION", "30")),
+            lease_renew_deadline_seconds=float(os.getenv("VAST_LEASE_RENEW_DEADLINE", "20")),
+            lease_retry_seconds=float(os.getenv("VAST_LEASE_RETRY", "5")),
         )
 
 

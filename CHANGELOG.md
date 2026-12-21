@@ -5,6 +5,62 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## 0.6.0
+
+CRDs change (additive; `templateRef`/`orderRef` of a VastInstance are now
+required by a validation rule instead of `required`). Apply the CRDs first.
+Keep the Deployment strategy `Recreate` for this upgrade: 0.5 and older do not
+know the leader Lease.
+
+### Added
+
+- **Leader election.** Replicas compete for a `coordination.k8s.io` Lease in
+  the operator's namespace. A standby runs no handler and no timer; it takes
+  over about 30 seconds after the leader dies, at once after a clean stop. An
+  operator that cannot renew its Lease exits. Every Vast.ai write re-checks
+  the Lease first. `replicaCount: 2` is supported; `strategyType` is a new
+  chart value. New RBAC: a Role for `leases` in the release namespace. Runs
+  outside a cluster without `VAST_LEASE_NAMESPACE` elect no leader and say so.
+- **No duplicate rental after a lost answer.** Each launch is recorded in
+  `VastInstance.status.operation` before the create call and the rental
+  carries the label `vastop/<name>/<uid>/<operation>`. After a crash, timeout
+  or 5xx the operator looks the label up and adopts the rental. It launches
+  again only when nothing appeared for `VAST_CREATE_SETTLE_SECONDS` (180).
+- **Blocked launches.** Rentals that carry an instance's label but are not in
+  its status stop new launches for that instance
+  (`status.operationBlocked`, `status.unrecordedRentals`) until they are
+  removed. VastAlert event `OperationBlocked` (notify only).
+- **`VastInstance.spec.managementPolicy: ObserveOnly`**: mirror a rental and
+  never create, replace or destroy it, also not when the object is deleted.
+  With `externalInstanceId` it watches a rental made by hand; without it, it
+  pauses all changes to a managed one.
+
+### Changed
+
+- A rental labelled for another VastInstance is never destroyed. Rentals from
+  before this version have no label and are managed by their recorded id.
+- Deleting a VastInstance waits for a launch with unknown outcome and reports
+  rentals it cannot attribute instead of leaving them behind.
+- After a 5xx or timeout on create the next attempt can take 180 s (was 60 s).
+
+### Fixed
+
+- Two handlers of one VastInstance (ref change, sync timer, alert recreate)
+  running at the same time could rent two machines, or lose the id of the new
+  one. They now run one after another.
+- An `orderRef` change is applied by the sync timer when the update handler
+  could not do it.
+- VastAlert: a failed Slack call lost the event and skipped the recreate. The
+  recreate no longer depends on Slack and the notification is retried.
+- VastAlert recreate launched a second rental when destroying the old one
+  failed. It now retries the destroy.
+- A replacement whose destroy failed was forgotten and kept running.
+
+### Known issue
+
+- When a VastAlert recreate fails after `InstanceStopped` (also in 0.5.0), it
+  is not tried again. `restartPolicy: Always` on the VastInstance does retry.
+
 ## 0.5.0
 
 CRDs change (additive only). Apply the new CRDs before the new operator; Flux

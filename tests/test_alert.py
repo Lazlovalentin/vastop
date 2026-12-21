@@ -8,6 +8,9 @@ from typing import Any
 
 import pytest
 
+from tests.fake_k8s import FakeK8s
+from vastai_operator import operations
+
 
 @pytest.fixture(autouse=True)
 def _api_key_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,25 +223,19 @@ async def test_recreate_calls_launcher_and_patches_status(
 
     monkeypatch.setattr(alert, "launch_instance", _fake_launch)
 
-    patched: list[dict[str, Any]] = []
-
-    class _Custom:
-        def patch_namespaced_custom_object_status(self, **kwargs: Any) -> None:
-            patched.append(kwargs)
-
-    monkeypatch.setattr(alert, "_custom", lambda: _Custom())
+    k8s = FakeK8s()
+    obj = k8s.add("vastinstances", "vinst-1",
+                  spec={"templateRef": {"name": "t"}, "orderRef": {"name": "o"}})
+    monkeypatch.setattr(operations, "_custom", lambda: k8s)
+    monkeypatch.setattr(alert, "_custom", lambda: k8s)
 
     new_id = await alert._do_recreate(
-        namespace="default",
-        instance_name="vinst-1",
-        instance_obj={"spec": {"templateRef": {"name": "t"}, "orderRef": {"name": "o"}}},
+        namespace="default", instance_name="vinst-1", instance_obj=obj,
         logger=logging.getLogger("test"),
     )
     assert new_id == 4242
-    assert len(patched) == 1
-    body = patched[0]["body"]
-    assert body["status"]["instanceId"] == 4242
-    assert body["status"]["phase"] == "Creating"
+    assert obj["status"]["instanceId"] == 4242
+    assert obj["status"]["phase"] == "Creating"
 
 
 async def test_recreate_skips_when_instance_missing(monkeypatch: pytest.MonkeyPatch) -> None:

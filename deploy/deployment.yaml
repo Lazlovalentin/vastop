@@ -33,6 +33,10 @@ spec:
           imagePullPolicy: IfNotPresent
           args: []
           env:
+            - name: VAST_LEASE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: VAST_SYNC_INTERVAL
               value: "60"
             # Worker health probe cadence: 24s = 5 probes per 2 minutes.

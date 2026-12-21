@@ -7,9 +7,8 @@ metadata:
     {{- include "vastai-operator.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  # kopf peering is not configured — never run more than one active reconciler.
   strategy:
-    type: Recreate
+    type: {{ .Values.strategyType }}
   selector:
     matchLabels:
       {{- include "vastai-operator.selectorLabels" . | nindent 6 }}
@@ -37,6 +36,10 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
+            - name: VAST_LEASE_NAME
+              value: {{ include "vastai-operator.fullname" . | quote }}
+            - name: VAST_LEASE_NAMESPACE
+              value: {{ .Release.Namespace | quote }}
             - name: VAST_SYNC_INTERVAL
               value: {{ .Values.config.syncIntervalSeconds | quote }}
             - name: VAST_HEALTH_PROBE_INTERVAL

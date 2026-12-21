@@ -7,6 +7,9 @@ from typing import Any
 
 import pytest
 
+from tests.fake_k8s import FakeK8s
+from vastai_operator import operations
+
 
 @pytest.fixture(autouse=True)
 def _api_key_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -289,13 +292,16 @@ async def test_image_tag_change_drives_instance_recreate(
     new_launches: list[dict[str, Any]] = []
 
     class _FakeClient:
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
+
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
 
         async def get_instance(self, *a: Any, **k: Any) -> Any:
             raise AssertionError("must not poll Vast.ai when drift triggers")
 
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: _FakeClient())
 
     async def _fake_launch(spec: dict[str, Any], namespace: str, **_kw: Any) -> LaunchResult:
         new_launches.append({"spec": spec, "ns": namespace})
@@ -319,8 +325,11 @@ async def test_image_tag_change_drives_instance_recreate(
 
     monkeypatch.setattr(instance, "launch_instance", _fake_launch)
 
+    k8s = FakeK8s()
+    k8s.add("vastinstances", "inst", metadata={"uid": "uid-1"}, status={"instanceId": 1111})
+    monkeypatch.setattr(operations, "_custom", lambda: k8s)
     patch_obj = _Patch()
-    await instance.sync_status(
+    await instance._sync(
         spec={
             "templateRef": {"name": "ubuntu-ssh"},
             "orderRef": {"name": "o"},
@@ -328,7 +337,7 @@ async def test_image_tag_change_drives_instance_recreate(
         },
         status={"instanceId": 1111, "resolvedTemplate": "ubuntu-ssh@1"},  # was 22.04
         patch=patch_obj,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logging.getLogger("test"),
     )
 

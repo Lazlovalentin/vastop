@@ -11,8 +11,9 @@ That status is written by kopf only after the handler returns, so a launch
 that just happened is not visible yet: an in-process claim covers that gap
 for ``CLAIM_TTL_SECONDS``; a claim is not released after a successful launch,
 it simply expires once the status shows the replacement. The operator runs
-one active replica, so in-process claims are enough; a second active process
-would need a shared lease.
+one active replica (leadership.py), so in-process claims are enough; after a
+failover a launch that was cut off is still visible as the sibling's
+``status.operation`` and counts as an occupied slot.
 """
 
 from __future__ import annotations
@@ -87,7 +88,9 @@ def acquire(
     busy = set(claims)
     for sibling in (list_siblings or _list_siblings)(namespace, cfg.group):
         sname = sibling["metadata"]["name"]
-        if (sibling.get("status") or {}).get("rolloverInstanceId"):
+        status = sibling.get("status") or {}
+        renting = (status.get("operation") or {}).get("slot") == "replacement"
+        if status.get("rolloverInstanceId") or renting:
             busy.add(sname)
     busy.discard(name)
     if len(busy) >= cfg.max_surge:
@@ -96,6 +99,31 @@ def acquire(
     claims[name] = t
     _claims[key] = claims
     return True, "slot granted"
+
+
+def launching(status: dict[str, Any], field: str) -> Any:
+    """What a launch without a recorded outcome may be renting."""
+    return ((status.get("operation") or {}).get("rental") or {}).get(field)
+
+
+def _held_offers(child: dict[str, Any]) -> set[int]:
+    pin = ((child.get("spec") or {}).get("orderRef") or {}).get("offerId")
+    status = child.get("status") or {}
+    held = (pin, status.get("offerId"), status.get("rolloverOfferId"), launching(status, "offerId"))
+    return {int(v) for v in held if v is not None}
+
+
+def _held_hosts(child: dict[str, Any], spread_by: tuple[str, ...]) -> set[tuple[str, int]]:
+    status = child.get("status") or {}
+    return {
+        (field, int(value))
+        for field in spread_by
+        for value in (
+            *(status.get(key) for key in RENTED_FIELDS.get(field, ())),
+            launching(status, field),
+        )
+        if value is not None
+    }
 
 
 def sibling_occupancy(
@@ -117,15 +145,8 @@ def sibling_occupancy(
     for sibling in (list_siblings or _list_siblings)(namespace, cfg.group):
         if sibling["metadata"]["name"] == name:
             continue
-        pin = ((sibling.get("spec") or {}).get("orderRef") or {}).get("offerId")
-        status = sibling.get("status") or {}
-        for value in (pin, status.get("offerId"), status.get("rolloverOfferId")):
-            if value is not None:
-                offers.add(int(value))
-        for field in cfg.spread_by:
-            for key in RENTED_FIELDS.get(field, ()):
-                if status.get(key) is not None:
-                    hosts.add((field, int(status[key])))
+        offers |= _held_offers(sibling)
+        hosts |= _held_hosts(sibling, cfg.spread_by)
     return offers, hosts
 
 

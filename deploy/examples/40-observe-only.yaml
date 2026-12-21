@@ -1,0 +1,10 @@
+# Watch a rental that was made by hand on Vast.ai. The operator mirrors its
+# state (kubectl get vi) and never changes or destroys it, also not when this
+# object is deleted.
+apiVersion: vast.ai/v1alpha1
+kind: VastInstance
+metadata:
+  name: hand-made-rental
+spec:
+  managementPolicy: ObserveOnly
+  externalInstanceId: 12345678

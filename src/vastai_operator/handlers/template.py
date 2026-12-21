@@ -334,6 +334,17 @@ async def reconcile(
     patch.status["lastVerifyTime"] = _now()
     inherited = account_env_findings(account_keys, policy)
     patch.status["inheritedAccountEnv"] = inherited
+    _record_verdict(status, patch, hash_id, differences, inherited if policy.enforce else [])
+
+
+def _record_verdict(
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    hash_id: str,
+    differences: list[str] | None,
+    blocking_env: list[str],
+) -> None:
+    """Phase and drift after a readback; ``differences`` None = template gone."""
     if not status.get("specHash"):
         # Registered by an operator before 0.4: report, never block launches
         # on an upgrade because of how an old version serialized the payload.
@@ -348,15 +359,14 @@ async def reconcile(
     elif differences:
         patch.status["phase"] = "Drifted"
         patch.status["drift"] = differences
-    elif inherited and policy.enforce:
+    elif blocking_env:
         patch.status["phase"] = "Invalid"
-        patch.status["message"] = "Rejected by spec.policy: " + "; ".join(inherited)
+        patch.status["message"] = "Rejected by spec.policy: " + "; ".join(blocking_env)
     elif status.get("phase") in ("Drifted", "Failed", "Invalid"):
         # Invalid here came from inherited account env that is now gone.
         patch.status["phase"] = "Ready"
         patch.status["drift"] = []
         patch.status["message"] = f"Vast.ai template {hash_id} verified"
-
 
 
 def _instance_refs(namespace: str, name: str) -> list[dict[str, Any]]:

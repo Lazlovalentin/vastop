@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from tests.fake_k8s import FakeK8s
+from vastai_operator import operations
 from vastai_operator.handlers.instance import RolloverConfig
 from vastai_operator.vast_client import InstanceState
 
@@ -56,6 +58,9 @@ class _Client:
     async def get_instance(self, instance_id: int) -> InstanceState | None:
         return self.instances.get(instance_id)
 
+    async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+        return []
+
     async def destroy_instance(self, instance_id: int) -> None:
         self.destroyed.append(instance_id)
         self.instances.pop(instance_id, None)
@@ -100,7 +105,7 @@ async def test_no_rollover_outside_window(
         patch=patch_obj,
         state=_state(end_in=3600),  # an hour left
         client=_Client({}),
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     assert patch_obj.status == {}
@@ -133,7 +138,7 @@ async def test_rollover_launches_replacement_inside_window(
         patch=patch_obj,
         state=_state(iid=1111, end_in=300),  # 5 min left, window is 10
         client=_Client({}),
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     assert launched == ["default"]
@@ -156,13 +161,13 @@ async def test_no_rollover_for_open_ended_or_stopped(
     # No end_date -> open-ended rental, nothing to roll.
     await instance._maybe_rollover(
         spec={"rollover": {}}, status={"instanceId": 1}, patch=patch_obj,
-        state=_state(end_in=None), client=_Client({}), namespace="default", logger=logger,
+        state=_state(end_in=None), client=_Client({}), ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     # Stopped instance inside window -> alert/recreate territory, not rollover.
     await instance._maybe_rollover(
         spec={"rollover": {}}, status={"instanceId": 1}, patch=patch_obj,
         state=_state(status="stopped", end_in=60), client=_Client({}),
-        namespace="default", logger=logger,
+        ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert patch_obj.status == {}
 
@@ -200,7 +205,7 @@ async def test_old_kept_until_replacement_healthy(
         patch=patch_obj,
         state=_state(iid=1111, end_in=300),
         client=client,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     assert client.destroyed == []
@@ -229,7 +234,7 @@ async def test_promotes_and_destroys_old_after_new_healthy(
         patch=patch_obj,
         state=_state(iid=1111, end_in=300),
         client=client,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     # Probed the REPLACEMENT through its own port mapping.
@@ -261,7 +266,7 @@ async def test_promotes_unhealthy_replacement_if_old_already_expired(
         patch=patch_obj,
         state=_state(iid=1111, end_in=10),
         client=client,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     assert client.destroyed == []  # nothing left to destroy
@@ -279,7 +284,7 @@ async def test_vanished_replacement_clears_state_for_retry(patch_obj: _Patch) ->
         patch=patch_obj,
         state=_state(iid=1111, end_in=300),
         client=client,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     assert patch_obj.status["rolloverInstanceId"] is None
@@ -306,7 +311,7 @@ async def test_without_healthcheck_running_is_enough(
         patch=patch_obj,
         state=_state(iid=1111, end_in=300),
         client=client,
-        namespace="default",
+        ref=instance.Ref("default", "inst", "uid-1"),
         logger=logger,
     )
     assert client.destroyed == [1111]
@@ -323,14 +328,19 @@ async def test_on_delete_destroys_both_rentals(monkeypatch: pytest.MonkeyPatch) 
     destroyed: list[int] = []
 
     class _FakeClient:
+        async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
+            return []
+
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
 
-    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ref: _FakeClient())
+    k8s = FakeK8s()
+    k8s.add("vastinstances", "inst", metadata={"uid": "uid-1"}, status={"instanceId": 1111, "rolloverInstanceId": 2222})
+    monkeypatch.setattr(operations, "_custom", lambda: k8s)
     await instance.on_delete(
-        spec={},
-        status={"instanceId": 1111, "rolloverInstanceId": 2222},
-        namespace="default",
+        patch=_Patch(),
+        namespace="default", name="inst", uid="uid-1",
         logger=logger,
     )
     assert destroyed == [1111, 2222]

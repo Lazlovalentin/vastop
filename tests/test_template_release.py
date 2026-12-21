@@ -406,3 +406,129 @@ async def test_adopted_update_does_not_claim_a_retained_previous(
     patch = await _update(status, SPEC | {"retainPrevious": 3}, 2)
     assert patch.status["vastTemplateHash"] == status["vastTemplateHash"]
     assert "retained" not in patch.status["message"]
+
+
+# ---------- answers of unexpected shape, failures ----------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({"hash_id": "h", "id": 1}, ("h", 1)),
+        ({"template": {"template_hash": "h", "id": "2"}}, ("h", 2)),
+        ({"new": {"hash": "h", "id": "x"}}, ("h", None)),
+        ({"success": True}, (None, None)),
+    ],
+)
+def test_hash_from_every_known_answer_shape(raw: dict[str, Any], expected: Any) -> None:
+    assert template._extract_hash(raw) == expected
+
+
+async def test_answer_without_a_hash_fails_without_echoing_it(
+    fake: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _odd(**_: Any) -> dict[str, Any]:
+        return {"env": "TOKEN=s3cret"}
+
+    monkeypatch.setattr(fake, "create_template", _odd)
+    with pytest.raises(kopf.TemporaryError, match="no hash") as failure:
+        await _create()
+    assert "s3cret" not in str(failure.value)
+
+
+@pytest.mark.parametrize(("value", "expected"), [("5", 5), (None, None), ("x", None)])
+def test_template_id_parsing(value: Any, expected: int | None) -> None:
+    assert template._int_or_none(value) == expected
+
+
+async def test_unregistered_template_has_nothing_to_check_or_delete(
+    fake: FakeTemplateClient,
+) -> None:
+    assert (await _tick({})).status == {}
+    await _delete({})
+    assert fake.deletes == []
+
+
+async def test_spec_rejected_by_policy_is_not_rechecked(fake: FakeTemplateClient) -> None:
+    status = {"vastTemplateHash": "h", "phase": "Invalid", "policyFindings": ["mutable tag"]}
+    assert (await _tick(status)).status == {}
+
+
+async def test_recently_verified_template_is_left_alone(fake: FakeTemplateClient) -> None:
+    status = (await _create()).status
+    fake.templates.clear()
+    assert "phase" not in (await _tick(status)).status
+
+
+async def test_failed_verification_changes_nothing(
+    fake: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = (await _create()).status | {"lastVerifyTime": None}
+    monkeypatch.setattr(fake, "get_template", _api_down)
+    assert (await _tick(status)).status == {}
+
+
+async def _api_down(*_: Any, **__: Any) -> Any:
+    raise VastAPIError("502")
+
+
+async def _two_retired(fake: FakeTemplateClient) -> dict[str, Any]:
+    status = (await _create()).status
+    for generation in (2, 3):
+        spec = SPEC | {"image": f"reg.example.com/worker:v{generation}", "retainPrevious": 5}
+        status = status | (await _update(status, spec, generation)).status
+    assert len(status["previousTemplates"]) == 2
+    return status | {"lastVerifyTime": None}
+
+
+@pytest.mark.parametrize("broken", ["list_instances", "delete_template"])
+async def test_retired_templates_are_kept_while_vast_is_down(
+    fake: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    status = await _two_retired(fake)
+    monkeypatch.setattr(fake, broken, _api_down)
+    patch = await _tick(status, SPEC | {"image": "reg.example.com/worker:v3", "retainPrevious": 0})
+    kept = patch.status.get("previousTemplates", status["previousTemplates"])
+    assert len(kept) == 2
+
+
+async def test_current_template_is_never_pruned(fake: FakeTemplateClient) -> None:
+    status = (await _create()).status
+    status["previousTemplates"] = [{"hash": status["vastTemplateHash"], "id": 1}]
+    patch = await _tick(status, SPEC | {"retainPrevious": 0})
+    assert patch.status["previousTemplates"] == []
+    assert fake.deletes == []
+
+
+async def test_delete_waits_while_users_cannot_be_checked(
+    fake: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kubernetes.client import ApiException
+
+    status = (await _create()).status
+    with monkeypatch.context() as mp:
+        mp.setattr(fake, "list_instances", _api_down)
+        with pytest.raises(kopf.TemporaryError, match="Cannot check rentals"):
+            await _delete(status)
+
+    class _Down:
+        def list_namespaced_custom_object(self, **_: Any) -> None:
+            raise ApiException(status=500)
+
+    monkeypatch.setattr(template, "_custom", _Down)
+    with pytest.raises(kopf.TemporaryError, match="Cannot list"):
+        await _delete(status)
+    assert fake.deletes == []
+
+
+async def test_template_with_inherited_account_env_becomes_invalid_then_recovers(
+    fake: FakeTemplateClient,
+) -> None:
+    spec = SPEC | {"policy": {"enforce": True, "allowedAccountEnv": []}}
+    status = (await _create(spec)).status | {"lastVerifyTime": None}
+    fake.account_env = {"HF_TOKEN": "x"}
+    patch = await _tick(status, spec)
+    assert patch.status["phase"] == "Invalid"
+    fake.account_env = {}
+    patch = await _tick(status | patch.status | {"lastVerifyTime": None}, spec)
+    assert patch.status["phase"] == "Ready"

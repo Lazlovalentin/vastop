@@ -26,8 +26,24 @@ spec:
           properties:
             spec:
               type: object
-              required: [templateRef, orderRef]
+              x-kubernetes-validations:
+                - rule: "(has(self.templateRef) && has(self.orderRef)) || (has(self.externalInstanceId) && has(self.managementPolicy) && self.managementPolicy == 'ObserveOnly')"
+                  message: templateRef and orderRef are required unless ObserveOnly watches an externalInstanceId
+                - rule: "!has(self.externalInstanceId) || (has(self.managementPolicy) && self.managementPolicy == 'ObserveOnly')"
+                  message: externalInstanceId needs managementPolicy ObserveOnly
               properties:
+                managementPolicy:
+                  type: string
+                  enum: [Managed, ObserveOnly]
+                  description: |
+                    Managed when unset. ObserveOnly mirrors the rental into status and never creates,
+                    replaces or destroys anything on Vast.ai, also not when this
+                    object is deleted. Use it for rentals made by hand
+                    (externalInstanceId) or to pause changes to a managed one.
+                externalInstanceId:
+                  type: integer
+                  minimum: 1
+                  description: Vast.ai instance to watch with managementPolicy ObserveOnly.
                 templateRef:
                   type: object
                   required: [name]
@@ -204,6 +220,32 @@ spec:
               properties:
                 instanceId:
                   type: integer
+                observedInstanceId:
+                  type: integer
+                  nullable: true
+                  description: The externalInstanceId being mirrored; never destroyed by the operator.
+                operation:
+                  type: object
+                  nullable: true
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: |
+                    A launch that was sent to Vast.ai and whose result is not
+                    recorded yet. Written before the create call; the rental
+                    carries operation.label.
+                launchAttempted:
+                  type: boolean
+                  description: A create call was sent at least once; deletion then checks Vast.ai for leftovers.
+                operationBlocked:
+                  type: string
+                  nullable: true
+                  description: |
+                    Set while rentals with this object's label exist that the
+                    status does not know. No new rental until they are gone.
+                unrecordedRentals:
+                  type: array
+                  nullable: true
+                  items:
+                    type: integer
                 phase:
                   type: string
                   enum: [Pending, Resolving, Searching, Creating, Running, Stopped, Failed, Terminating]
