@@ -48,6 +48,21 @@ spec:
                         Pin a specific offer from the Order's status.matchingOffers
                         instead of the cheapest. Set by VastInstanceGroup to spread
                         replicas across distinct offers; leave unset for cheapest.
+                surge:
+                  type: object
+                  description: Set by VastInstanceGroup; caps concurrent replacement rentals.
+                  properties:
+                    group:
+                      type: string
+                    maxSurge:
+                      type: integer
+                      minimum: 1
+                    spreadBy:
+                      type: array
+                      description: The Order's placement.spreadBy; replacements avoid siblings' hosts/machines.
+                      items:
+                        type: string
+                        enum: [machineId, hostId]
                 envOverrides:
                   type: object
                   additionalProperties:
@@ -98,6 +113,26 @@ spec:
                       minimum: 1
                       default: 3
                       description: Consecutive failures before workerHealthy flips to false.
+                restartPolicy:
+                  type: string
+                  enum: [Never, Always]
+                  default: Never
+                  description: |
+                    Self-healing. Never only mirrors Vast.ai state. Always makes the
+                    controller relaunch the instance when the rental is gone, when
+                    the health check settles on unhealthy, or when Vast.ai reports it
+                    stopped/failed for longer than restartGraceSeconds. With Always a
+                    VastAlert on this instance only notifies; it does not recreate.
+                restartGraceSeconds:
+                  type: integer
+                  minimum: 0
+                  default: 300
+                  description: How long a rental may stay stopped/failed before it is replaced.
+                minRestartIntervalSeconds:
+                  type: integer
+                  minimum: 0
+                  default: 300
+                  description: Minimum time between two launches of this instance.
                 recreateOnRefChange:
                   type: boolean
                   default: true
@@ -182,9 +217,27 @@ spec:
                   type: number
                 offerId:
                   type: integer
+                replacementWait:
+                  type: string
+                  nullable: true
+                  description: |
+                    Why a blue-green or rollover replacement is not running yet
+                    (no maxSurge slot in the group, or its launch failed).
+                hostId:
+                  type: integer
+                  nullable: true
+                machineId:
+                  type: integer
+                  nullable: true
                 resolvedTemplate:
                   type: string
                   description: Generation+name of the template used at create time.
+                resolvedTemplateHash:
+                  type: string
+                  nullable: true
+                  description: |
+                    Vast.ai template hash the rental was launched from. A template
+                    edit that keeps this hash is not drift.
                 resolvedOrder:
                   type: string
                 lastSyncTime:
@@ -227,9 +280,20 @@ spec:
                 rolloverResolvedTemplate:
                   type: string
                   nullable: true
+                rolloverResolvedTemplateHash:
+                  type: string
+                  nullable: true
                 rolloverResolvedOrder:
                   type: string
                   nullable: true
+                replacementFailedOffers:
+                  type: array
+                  nullable: true
+                  items:
+                    type: integer
+                  description: |
+                    Offers whose host could not start a replacement; the next
+                    replacement avoids them. After 3 a blue-green update stops.
                 rolloverReason:
                   type: string
                   nullable: true
@@ -253,6 +317,10 @@ spec:
         - name: Order
           type: string
           jsonPath: .spec.orderRef.name
+        - name: Restarts
+          type: integer
+          jsonPath: .status.restartCount
+          priority: 1
         - name: InstanceID
           type: integer
           jsonPath: .status.instanceId

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 _API_KEY_RE = re.compile(r"(api_key=)[^\s&'\"]+")
+_URL_RE = re.compile(r"https?://\S+")
 
 
 def redact(text: str) -> str:
@@ -36,6 +38,10 @@ def redact(text: str) -> str:
     return _API_KEY_RE.sub(r"\1<redacted>", text)
 
 
+# Offers fetched per search; placement filters them client-side.
+SEARCH_LIMIT = 500
+
+
 class VastAPIError(RuntimeError):
     """Raised when the Vast.ai API returns an error or no matching offer.
 
@@ -43,8 +49,23 @@ class VastAPIError(RuntimeError):
     interpolating an SDK exception.
     """
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(redact(message))
+        self.status_code = status_code
+
+    @property
+    def rejected(self) -> bool:
+        """The API answered with a 4xx: the request was refused, nothing was created.
+
+        Only then is it safe to try another offer. A 5xx, a timeout or a
+        dropped connection leaves the outcome unknown.
+        """
+        return self.status_code is not None and 400 <= self.status_code < 500
+
+
+def http_status(exc: Exception) -> int | None:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
 
 
 def api_detail(exc: Exception) -> str:
@@ -67,9 +88,20 @@ def api_detail(exc: Exception) -> str:
 
 
 def _is_not_found(exc: Exception) -> bool:
-    """True when an SDK exception reports a missing resource (404)."""
-    msg = str(exc).lower()
-    return "not found" in msg or "404" in msg
+    """True when an SDK exception reports a missing resource (404).
+
+    The HTTP status is authoritative when the exception carries a response.
+    Only without one is the text consulted, and then with URLs stripped: the
+    request URL holds the instance id and the API key, and either can contain
+    the digits "404", which would turn any failure on that instance into "the
+    rental is gone" -- a destroy that silently did nothing, a live rental
+    reported as lost.
+    """
+    status = http_status(exc)
+    if status is not None:
+        return status == 404
+    msg = _URL_RE.sub("", str(exc)).lower()
+    return "not found" in msg or re.search(r"\b404\b", msg) is not None
 
 
 @dataclass(frozen=True)
@@ -158,6 +190,8 @@ class Offer:
     gpu_ram_gb: float = 0.0
     geolocation: str = ""
     reliability: float = 0.0
+    machine_id: int | None = None
+    host_id: int | None = None
 
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> Offer:
@@ -176,7 +210,16 @@ class Offer:
             gpu_ram_gb=round(float(raw.get("gpu_ram") or 0.0) / 1024, 1),
             geolocation=str(raw.get("geolocation") or ""),
             reliability=float(raw.get("reliability2") or raw.get("reliability") or 0.0),
+            machine_id=_opt_id(raw.get("machine_id")),
+            host_id=_opt_id(raw.get("host_id")),
         )
+
+
+def _opt_id(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -190,6 +233,23 @@ class InstanceState:
     ports: dict[int, int] | None = None
     # Rental contract end as unix epoch; None for open-ended rentals.
     end_date: float | None = None
+    # First line of Vast.ai's status_msg when the host could not start the
+    # container (bad entrypoint, missing image, OCI error). Vast.ai leaves
+    # actual_status at "created" in that case, so without this the instance
+    # would look like it is still booting forever.
+    container_error: str | None = None
+    # What Vast.ai wants the instance to be. "stopped" while the container is
+    # still loading means the host gave up on starting it.
+    intended_status: str | None = None
+
+    @property
+    def start_failure(self) -> str | None:
+        """Why the container will not come up on this host, or None."""
+        if self.container_error:
+            return self.container_error
+        if self.intended_status == "stopped" and self.status in ("loading", "created"):
+            return f"Vast.ai stopped the instance while it was {self.status}"
+        return None
 
     def external_port(self, container_port: int) -> int | None:
         return (self.ports or {}).get(container_port)
@@ -224,7 +284,40 @@ class InstanceState:
             dph_total=float(raw.get("dph_total", 0.0)),
             ports=cls._parse_ports(raw.get("ports")),
             end_date=float(raw["end_date"]) if raw.get("end_date") else None,
+            container_error=_container_error(raw),
+            intended_status=str(raw["intended_status"]) if raw.get("intended_status") else None,
         )
+
+
+_START_ERROR_MARKERS = (
+    "error response from daemon",
+    "failed to start containers",
+    "oci runtime create failed",
+    "failed to create task for container",
+    "pull access denied",
+    "manifest unknown",
+)
+
+
+def _container_error(raw: dict[str, Any]) -> str | None:
+    """Detect a container that the host failed to start.
+
+    Only reported while the instance is not running: a running container's
+    status_msg may still carry an old error from an earlier start attempt.
+    """
+    if str(raw.get("actual_status") or "").lower() == "running":
+        return None
+    msg = str(raw.get("status_msg") or "").strip()
+    lowered = msg.lower()
+    if not any(marker in lowered for marker in _START_ERROR_MARKERS):
+        return None
+    first = msg.splitlines()[0] if msg else ""
+    return first[:300]
+
+
+def args_for_onstart(onstart: str) -> list[str]:
+    """Container argv for a runtype=args launch of a shell command line."""
+    return ["sh", "-c", onstart]
 
 
 class VastClient:
@@ -233,9 +326,30 @@ class VastClient:
     def __init__(self, api_key: str) -> None:
         if not api_key:
             raise VastAPIError("Vast.ai API key is empty")
+        self._api_key = api_key
         self._sdk = VastAI(api_key=api_key)
+        self._once: Any = None
 
-    async def _run(self, fn, *args, **kwargs):  # type: ignore[no-untyped-def]
+    @property
+    def _sdk_once(self) -> Any:
+        """An SDK that sends each request exactly once.
+
+        The SDK retries every method on a timeout, a dropped connection and
+        502/503/504 -- PUT /asks/{id}/ and POST /template/ included. When the
+        first attempt reached Vast.ai and only the answer was lost, a retry
+        rents a second machine or registers a second template. Calls that
+        create something go through this client; the caller decides what to
+        do about an unknown outcome.
+        """
+        if self._once is None:
+            try:
+                self._once = VastAI(api_key=self._api_key, retry=1)
+            except TypeError:  # an SDK (or test double) without the retry knob
+                logger.warning("Vast.ai SDK has no retry setting; creates may be retried")
+                self._once = self._sdk
+        return self._once
+
+    async def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await asyncio.to_thread(fn, *args, **kwargs)
 
     async def search_offers(self, filters: OfferFilters) -> list[Offer]:
@@ -245,6 +359,10 @@ class VastClient:
                 query=filters.to_query(),
                 type=filters.sdk_offer_type,
                 order="dph_total",
+                # Region and subdivision are filtered here, not by Vast.ai: a
+                # short page of the cheapest offers in a country can miss the
+                # wanted states entirely.
+                limit=SEARCH_LIMIT,
             )
         except Exception as exc:
             raise VastAPIError(f"search_offers failed: {api_detail(exc)}") from exc
@@ -280,15 +398,25 @@ class VastClient:
             kwargs["image"] = image
         if env:
             kwargs["env"] = dict(env)
-        if onstart:
+        if onstart and runtype == "args":
+            # runtype=args: Vast.ai makes `onstart` the container entrypoint
+            # as ONE argv element ("python3 /x.py" -> exec of a file with that
+            # name), even when an args list is sent too. Seen live on
+            # 2026-12-21 (image_args was right, onstart still exec'd). So the
+            # command goes only as argv through a shell, and onstart stays
+            # null, which also clears any onstart stored on the template.
+            kwargs["args"] = args_for_onstart(onstart)
+        elif onstart:
             kwargs["onstart_cmd"] = onstart
         if ssh_key:
             kwargs["extra"] = {"ssh_key": ssh_key}
 
         try:
-            raw = await self._run(self._sdk.create_instance, **kwargs)
+            raw = await self._run(self._sdk_once.create_instance, **kwargs)
         except Exception as exc:
-            raise VastAPIError(f"create_instance failed: {api_detail(exc)}") from exc
+            raise VastAPIError(
+                f"create_instance failed: {api_detail(exc)}", status_code=http_status(exc)
+            ) from exc
         instance_id = self._extract_instance_id(raw)
         if instance_id is None:
             raise VastAPIError(f"create_instance returned no id: {raw!r}")
@@ -361,7 +489,7 @@ class VastClient:
         # are given, POST /template/ directly with docker_login_user/pass —
         # the fields the Vast.ai web console itself uses.
         login_parts = image_login.split(" ") if image_login else []
-        sdk_http = getattr(self._sdk, "client", None)
+        sdk_http = getattr(self._sdk_once, "client", None)
         if len(login_parts) >= 3 and sdk_http is not None:
             payload = {
                 "name": name,
@@ -399,12 +527,51 @@ class VastClient:
                 raise VastAPIError(f"create_template failed: {api_detail(exc)}") from exc
         else:
             try:
-                raw = await self._run(self._sdk.create_template, **kwargs)
+                raw = await self._run(self._sdk_once.create_template, **kwargs)
             except Exception as exc:
                 raise VastAPIError(f"create_template failed: {api_detail(exc)}") from exc
         if not isinstance(raw, dict):
             raise VastAPIError(f"create_template returned unexpected shape: {raw!r}")
         return raw
+
+    async def get_template(self, hash_id: str) -> dict[str, Any] | None:
+        """Read a template back from Vast.ai by hash. None when it does not exist.
+
+        The row includes ``docker_login_user`` / ``docker_login_pass`` in clear
+        text; callers must never write the raw row to status or logs.
+        """
+        try:
+            rows = await self._run(
+                self._sdk.search_templates, query={"hash_id": {"eq": hash_id}}
+            )
+        except Exception as exc:
+            raise VastAPIError(
+                f"search_templates failed: {api_detail(exc)}", status_code=http_status(exc)
+            ) from exc
+        for row in rows or []:
+            if isinstance(row, dict) and row.get("hash_id") == hash_id:
+                return row
+        return None
+
+    async def find_templates(self, name: str) -> list[dict[str, Any]]:
+        """Templates of this account with the given name (adoption after a lost answer)."""
+        try:
+            rows = await self._run(self._sdk.search_templates, query={"name": {"eq": name}})
+        except Exception as exc:
+            raise VastAPIError(
+                f"search_templates failed: {api_detail(exc)}", status_code=http_status(exc)
+            ) from exc
+        return [r for r in rows or [] if isinstance(r, dict) and r.get("name") == name]
+
+    async def list_instances(self) -> list[dict[str, Any]]:
+        """Every rental on the account, raw rows (label, template hash, status)."""
+        try:
+            rows = await self._run(self._sdk.show_instances)
+        except Exception as exc:
+            raise VastAPIError(
+                f"show_instances failed: {api_detail(exc)}", status_code=http_status(exc)
+            ) from exc
+        return [r for r in rows or [] if isinstance(r, dict)]
 
     async def update_template(
         self,
@@ -472,8 +639,6 @@ class VastClient:
                 logger.info("Vast.ai template %s already gone", hash_id or template_id)
                 return
             raise VastAPIError(f"delete_template failed: {api_detail(exc)}") from exc
-
-    # ---- Account-level environment variables (Vast.ai "secrets", /secrets/) ----
 
     async def create_env_var(self, name: str, value: str) -> dict[str, Any]:
         """Create an account-level Vast.ai env var (POST /secrets/)."""

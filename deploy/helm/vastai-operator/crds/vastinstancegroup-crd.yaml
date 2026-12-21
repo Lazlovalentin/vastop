@@ -53,6 +53,13 @@ spec:
                   properties:
                     name:
                       type: string
+                maxSurge:
+                  type: integer
+                  minimum: 1
+                  default: 1
+                  description: |
+                    How many children may hold a second (replacement) rental at
+                    once during a blue-green update or pre-expiry rollover.
                 instanceTemplate:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true

@@ -11,13 +11,14 @@ import base64
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import kopf
 from kubernetes import client as k8s_client
 
 from .config import CONFIG
+from .template_policy import TemplatePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class TemplateSpec:
     runtype: str = "ssh"
     template_hash_id: str | None = None
     template_phase: str | None = None
+    policy: TemplatePolicy = field(default_factory=TemplatePolicy)
 
     @property
     def resolved_marker(self) -> str:
@@ -52,6 +54,10 @@ class OrderPick:
     price_per_hour: float
     rental_type: str = "on-demand"
     bid_price_per_hour: float | None = None
+    # Physical placement of the offer, from status.matchingOffers (None for
+    # Orders written before placement existed).
+    machine_id: int | None = None
+    host_id: int | None = None
 
     @property
     def resolved_marker(self) -> str:
@@ -64,7 +70,7 @@ def _custom() -> k8s_client.CustomObjectsApi:
 
 def fetch_template(namespace: str, name: str) -> TemplateSpec:
     try:
-        obj = _custom().get_namespaced_custom_object(
+        obj: dict[str, Any] = _custom().get_namespaced_custom_object(
             group=CONFIG.api_group,
             version=CONFIG.api_version,
             namespace=namespace,
@@ -90,9 +96,18 @@ def fetch_template(namespace: str, name: str) -> TemplateSpec:
         raise kopf.TemporaryError(
             f"VastTemplate {namespace}/{name} phase={template_phase}, waiting for Ready", delay=15
         )
+    synced = status.get("syncedGeneration")
+    if synced is not None and int(synced) != _generation(obj):
+        # The spec was edited and the template controller has not registered
+        # it yet: the hash in status still belongs to the previous version.
+        # Launching now would run the old template under the new marker.
+        raise kopf.TemporaryError(
+            f"VastTemplate {namespace}/{name} generation {_generation(obj)} not synced yet",
+            delay=15,
+        )
     return TemplateSpec(
         name=name,
-        generation=int(obj.get("metadata", {}).get("generation", 0)),
+        generation=_generation(obj),
         image=spec.get("image"),
         disk_gb=int(spec.get("diskGB", 32)),
         env=dict(spec.get("env") or {}),
@@ -101,21 +116,13 @@ def fetch_template(namespace: str, name: str) -> TemplateSpec:
         runtype=spec.get("runtype", "ssh"),
         template_hash_id=template_hash,
         template_phase=template_phase,
+        policy=TemplatePolicy.from_spec(spec),
     )
 
 
-def fetch_order_pick(
-    namespace: str, name: str, offer_id: int | None = None
-) -> OrderPick:
-    """Return an offer the referenced VastOrder currently knows about.
-
-    Default: the cheapest offer (``status.cheapestOfferId``). When ``offer_id``
-    is given (VastInstanceGroup pins a specific offer per replica), that exact
-    offer must still be present in ``status.matchingOffers`` — otherwise it was
-    taken/expired and a TemporaryError lets the caller reassign.
-    """
+def _read_order(namespace: str, name: str) -> dict[str, Any]:
     try:
-        obj = _custom().get_namespaced_custom_object(
+        obj: dict[str, Any] = _custom().get_namespaced_custom_object(
             group=CONFIG.api_group,
             version=CONFIG.api_version,
             namespace=namespace,
@@ -128,43 +135,95 @@ def fetch_order_pick(
                 f"VastOrder {namespace}/{name} not found", delay=30
             ) from exc
         raise kopf.TemporaryError(f"Error reading VastOrder: {exc}", delay=30) from exc
+    return obj
 
+
+def fetch_order_candidates(
+    namespace: str,
+    name: str,
+    offer_id: int | None = None,
+    exclude: set[int] | frozenset[int] = frozenset(),
+    avoid: set[int] | frozenset[int] = frozenset(),
+    exclude_hosts: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+) -> list[OrderPick]:
+    """Offers the referenced VastOrder currently knows about, best first.
+
+    The Order publishes them ranked (preferred subdivision, then price); that
+    order is kept.
+
+    With ``offer_id`` (VastInstanceGroup pins one offer per replica) the list
+    holds only that offer, which must still be in ``status.matchingOffers`` --
+    otherwise it was taken and a TemporaryError lets the caller reassign.
+    ``exclude`` drops offers this instance already rents: the Order status is
+    refreshed on a timer, so it can still list the machine the serving rental
+    took, and a replacement must not ask for it again. ``avoid`` only moves
+    offers to the back (the machine that just failed is the last resort).
+    ``exclude_hosts`` drops offers on a machine/host a sibling replica uses,
+    as ``("hostId", 7)`` / ``("machineId", 70)`` pairs.
+
+    A pin that is excluded or avoided is the offer this instance rents (a
+    replacement) or just left (a restart): the whole pool is used instead.
+    """
+    obj = _read_order(namespace, name)
     status = obj.get("status") or {}
+    generation = _generation(obj)
+    bid = status.get("effectiveBidPerHour")
 
-    if offer_id is not None:
-        match = next(
-            (
-                o
-                for o in (status.get("matchingOffers") or [])
-                if o.get("id") is not None and int(o["id"]) == int(offer_id)
-            ),
-            None,
+    def pick(oid: int, price: float, entry: dict[str, Any] | None = None) -> OrderPick:
+        entry = entry or {}
+        return OrderPick(
+            name=name,
+            generation=generation,
+            offer_id=oid,
+            price_per_hour=price,
+            rental_type=status.get("rentalTypeInUse") or "on-demand",
+            bid_price_per_hour=float(bid) if bid is not None else None,
+            machine_id=_opt_int(entry.get("machineId")),
+            host_id=_opt_int(entry.get("hostId")),
         )
+
+    published = [o for o in (status.get("matchingOffers") or []) if o.get("id") is not None]
+    offers = [o for o in published if not _on_excluded_host(o, exclude_hosts)]
+    if offer_id is not None and (int(offer_id) in exclude or int(offer_id) in avoid):
+        # The pin is the machine this instance rents (a replacement) or just
+        # left (a restart): choose from the pool instead.
+        offer_id = None
+    if offer_id is not None:
+        match = next((o for o in offers if int(o["id"]) == int(offer_id)), None)
         if match is None:
             raise kopf.TemporaryError(
                 f"VastOrder {namespace}/{name} offer {offer_id} no longer available",
                 delay=60,
             )
-        chosen_id = int(offer_id)
-        chosen_price = float(match.get("pricePerHour") or 0.0)
-    else:
-        cheapest_id = status.get("cheapestOfferId")
-        if not cheapest_id:
-            raise kopf.TemporaryError(
-                f"VastOrder {namespace}/{name} has no matching offers yet", delay=60
-            )
-        chosen_id = int(cheapest_id)
-        chosen_price = float(status.get("cheapestPricePerHour") or 0.0)
+        return [pick(int(offer_id), float(match.get("pricePerHour") or 0.0), match)]
 
-    bid = status.get("effectiveBidPerHour")
-    return OrderPick(
-        name=name,
-        generation=int(obj.get("metadata", {}).get("generation", 0)),
-        offer_id=chosen_id,
-        price_per_hour=chosen_price,
-        rental_type=status.get("rentalTypeInUse") or "on-demand",
-        bid_price_per_hour=float(bid) if bid is not None else None,
+    ranked = sorted(
+        # Stable sort on "avoid" only: the Order already published its offers
+        # best-first (preferred subdivision, then price). Re-sorting by price
+        # here would undo the placement preference.
+        offers, key=lambda o: int(o["id"]) in avoid
     )
+    picks = [
+        pick(int(o["id"]), float(o.get("pricePerHour") or 0.0), o)
+        for o in ranked
+        if int(o["id"]) not in exclude
+    ]
+    cheapest = status.get("cheapestOfferId")
+    if not picks and cheapest and int(cheapest) not in exclude and not published:
+        # Status written before matchingOffers existed: only the cheapest is known.
+        picks = [pick(int(cheapest), float(status.get("cheapestPricePerHour") or 0.0))]
+    if not picks:
+        raise kopf.TemporaryError(
+            f"VastOrder {namespace}/{name} has no usable matching offers yet", delay=60
+        )
+    return picks
+
+
+def fetch_order_pick(
+    namespace: str, name: str, offer_id: int | None = None
+) -> OrderPick:
+    """The first of :func:`fetch_order_candidates`: the best-ranked or the pinned offer."""
+    return fetch_order_candidates(namespace, name, offer_id=offer_id)[0]
 
 
 def read_secret_value(namespace: str, name: str, key: str) -> str:
@@ -269,3 +328,29 @@ def read_docker_login(
             f"Secret {namespace}/{name} has no {DOCKER_CONFIG_KEY}"
         )
     return docker_login_from_config(data[DOCKER_CONFIG_KEY], registry)
+
+
+def _opt_int(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _on_excluded_host(
+    entry: dict[str, Any], hosts: set[tuple[str, int]] | frozenset[tuple[str, int]]
+) -> bool:
+    if not hosts:
+        return False
+    return any(
+        (field, value) in hosts
+        for field in ("hostId", "machineId")
+        if (value := _opt_int(entry.get(field))) is not None
+    )
+
+
+def _generation(obj: dict[str, Any]) -> int:
+    metadata = obj.get("metadata")
+    if not isinstance(metadata, dict):
+        return 0
+    return int(metadata.get("generation") or 0)

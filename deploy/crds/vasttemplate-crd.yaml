@@ -93,6 +93,58 @@ spec:
                   type: boolean
                   default: true
                   description: Whether the Vast.ai template is private (not listed in marketplace).
+                retainPrevious:
+                  type: integer
+                  minimum: 0
+                  default: 1
+                  description: |
+                    Previous Vast.ai templates of this resource to keep after a spec
+                    change, newest first, for rollback. Older ones are deleted once
+                    no VastInstance and no rental on the account runs from them.
+                policy:
+                  type: object
+                  description: |
+                    Checks applied to this template. Findings are always written to
+                    status.policyFindings (names only, never values). With enforce
+                    set, a template with findings is not registered (phase Invalid).
+                  properties:
+                    enforce:
+                      type: boolean
+                      default: false
+                    allowMutableTag:
+                      type: boolean
+                      default: false
+                      description: Accept an image without a tag or tagged latest.
+                    allowSecretEnv:
+                      type: boolean
+                      default: false
+                      description: Accept env keys or values that look like credentials.
+                    allowedEnv:
+                      type: array
+                      items:
+                        type: string
+                      description: Env keys the template may declare. Absent = any.
+                    allowedPorts:
+                      type: array
+                      items:
+                        type: integer
+                      description: Ports the template may publish. Absent = any.
+                    dynamicEnv:
+                      type: array
+                      items:
+                        type: string
+                      description: |
+                        Env keys a VastInstance may set per launch through
+                        envOverrides (bootstrap data, launch id). Absent = any.
+                    allowedAccountEnv:
+                      type: array
+                      items:
+                        type: string
+                      description: |
+                        Account-level env vars (VastEnvVar) this template's rentals may
+                        inherit. Vast.ai injects every account env var into every
+                        instance; any other one is reported in
+                        status.inheritedAccountEnv. Absent = not checked.
                 apiKeySecretRef:
                   type: object
                   required: [name]
@@ -109,9 +161,44 @@ spec:
               properties:
                 phase:
                   type: string
-                  enum: [Pending, Ready, Failed]
+                  enum: [Pending, Ready, Failed, Drifted, Invalid]
                 message:
                   type: string
+                specHash:
+                  type: string
+                  description: sha256 of the normalized template sent to Vast.ai.
+                drift:
+                  type: array
+                  items:
+                    type: string
+                  description: Fields where Vast.ai's stored copy differs (names only).
+                policyFindings:
+                  type: array
+                  items:
+                    type: string
+                inheritedAccountEnv:
+                  type: array
+                  items:
+                    type: string
+                lastVerifyTime:
+                  type: string
+                  format: date-time
+                previousTemplates:
+                  type: array
+                  description: Retired Vast.ai templates kept for rollback, newest first.
+                  items:
+                    type: object
+                    properties:
+                      hash:
+                        type: string
+                      id:
+                        type: integer
+                        nullable: true
+                      generation:
+                        type: integer
+                        nullable: true
+                      retiredAt:
+                        type: string
                 vastTemplateHash:
                   type: string
                   description: Vast.ai template hash used by VastInstance.

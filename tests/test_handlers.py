@@ -41,7 +41,7 @@ async def test_instance_on_create_resolves_refs_and_launches(
 
     captured_specs: list[dict[str, Any]] = []
 
-    async def _fake_launch(spec: dict[str, Any], namespace: str) -> LaunchResult:
+    async def _fake_launch(spec: dict[str, Any], namespace: str, **_kw: Any) -> LaunchResult:
         captured_specs.append(spec)
         return LaunchResult(
             instance_id=1234,

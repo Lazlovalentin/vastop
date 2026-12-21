@@ -18,6 +18,9 @@ class OperatorConfig:
     # Worker health probe cadence: 24s = 5 probes per 2 minutes. This is the
     # global floor; spec.healthCheck.intervalSeconds can only slow it down.
     health_probe_seconds: float = 24.0
+    # How often a Ready template is read back from Vast.ai to catch drift or
+    # an external delete.
+    template_verify_seconds: float = 600.0
     default_api_key_env: str = "VAST_API_KEY"
 
     @classmethod
@@ -27,6 +30,7 @@ class OperatorConfig:
             search_timeout_seconds=float(os.getenv("VAST_SEARCH_TIMEOUT", "30")),
             order_refresh_seconds=float(os.getenv("VAST_ORDER_REFRESH", "300")),
             health_probe_seconds=float(os.getenv("VAST_HEALTH_PROBE_INTERVAL", "24")),
+            template_verify_seconds=float(os.getenv("VAST_TEMPLATE_VERIFY_INTERVAL", "600")),
         )
 
 

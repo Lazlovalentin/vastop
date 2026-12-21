@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import logging
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import kopf
 
 from ..config import CONFIG
+from ..placement import Placement, place_with_fallback
 from ..resolver import resolve_api_key
 from ..timeutils import seconds_since
 from ..vast_client import OfferFilters, VastAPIError, VastClient
@@ -60,6 +62,17 @@ def _filters_from_spec(spec: dict[str, Any]) -> OfferFilters:
     )
 
 
+def _with_placement_countries(filters: OfferFilters, placement: Placement) -> OfferFilters:
+    """Countries stay the first, server-side filter. A region preset or a
+    fallback region may need countries ``location.countries`` does not list,
+    so the search asks for the union; placement then applies the hard limits."""
+    extra = placement.search_countries()
+    if not extra:
+        return filters
+    merged = tuple(sorted(set(filters.countries) | set(extra)))
+    return dataclasses.replace(filters, countries=merged)
+
+
 def _opt_float(value: Any) -> float | None:
     return None if value is None else float(value)
 
@@ -83,20 +96,30 @@ async def _refresh_offers(
     namespace: str,
     logger: logging.Logger,
 ) -> None:
+    try:
+        placement = Placement.from_spec(spec)
+    except ValueError as exc:
+        patch.status["phase"] = "Failed"
+        patch.status["message"] = f"Invalid placement: {exc}"
+        raise kopf.PermanentError(str(exc)) from exc
     client = _client_for(spec, namespace)
-    filters = _filters_from_spec(spec)
+    filters = _with_placement_countries(_filters_from_spec(spec), placement)
     rental_in_use = filters.rental_type
     fell_back = False
     try:
         offers = await client.search_offers(filters)
+        outcome = place_with_fallback(offers, placement)
         if (
-            not offers
+            not outcome.accepted
             and filters.rental_type == "interruptible"
             and bool((spec.get("rental") or {}).get("fallbackToOnDemand", False))
         ):
-            logger.info("No interruptible offers; falling back to on-demand search")
-            offers = await client.search_offers(filters.with_rental_type("on-demand"))
-            if offers:
+            # Also when bid offers exist but placement rejects all of them.
+            logger.info("No usable interruptible offers; falling back to on-demand search")
+            on_demand = await client.search_offers(filters.with_rental_type("on-demand"))
+            fallback = place_with_fallback(on_demand, placement)
+            if fallback.accepted:
+                outcome = fallback
                 rental_in_use = "on-demand"
                 fell_back = True
     except VastAPIError as exc:
@@ -105,24 +128,34 @@ async def _refresh_offers(
         raise kopf.TemporaryError(str(exc), delay=60) from exc
 
     limit = int(spec.get("maxResults", 20))
-    trimmed = offers[:limit]
+    trimmed_placed = outcome.accepted[:limit]
+    trimmed = [p.raw for p in trimmed_placed]
 
+    patch.status["region"] = placement.region
+    patch.status["regionInUse"] = outcome.region_in_use
+    patch.status["fellBackToRegion"] = outcome.fell_back
+    patch.status["rejectedOffers"] = dict(sorted(outcome.rejected.items()))
     patch.status["matchingOffers"] = [
         {
-            "id": o.id,
-            "gpuName": o.gpu_name,
-            "numGpus": o.num_gpus,
-            "pricePerHour": o.dph_total,
-            "diskSpace": o.disk_space,
-            "inetDown": o.inet_down,
-            "inetUp": o.inet_up,
-            "minBid": o.min_bid,
-            "cpuCores": o.cpu_cores,
-            "ramGB": o.cpu_ram_gb,
-            "vramGB": o.gpu_ram_gb,
-            "geolocation": o.geolocation,
+            "id": p.raw.id,
+            "gpuName": p.raw.gpu_name,
+            "numGpus": p.raw.num_gpus,
+            "pricePerHour": p.raw.dph_total,
+            "diskSpace": p.raw.disk_space,
+            "inetDown": p.raw.inet_down,
+            "inetUp": p.raw.inet_up,
+            "minBid": p.raw.min_bid,
+            "cpuCores": p.raw.cpu_cores,
+            "ramGB": p.raw.cpu_ram_gb,
+            "vramGB": p.raw.gpu_ram_gb,
+            "geolocation": p.raw.geolocation,
+            "country": p.country,
+            "subdivision": p.subdivision,
+            "preferred": p.preferred,
+            "machineId": p.raw.machine_id,
+            "hostId": p.raw.host_id,
         }
-        for o in trimmed
+        for p in trimmed_placed
     ]
     patch.status["matchCount"] = len(trimmed)
     patch.status["lastSearchTime"] = dt.datetime.now(dt.UTC).isoformat()

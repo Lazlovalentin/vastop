@@ -83,10 +83,10 @@ async def test_launch_instance_propagates_order_missing(
         ),
     )
 
-    def _no_offers(ns: str, name: str, offer_id: int | None = None) -> None:
+    def _no_offers(ns: str, name: str, offer_id: int | None = None, **_kw) -> None:
         raise kopf.TemporaryError("no offers", delay=60)
 
-    monkeypatch.setattr(launcher, "fetch_order_pick", _no_offers)
+    monkeypatch.setattr(launcher, "fetch_order_candidates", _no_offers)
 
     with pytest.raises(kopf.TemporaryError):
         await launcher.launch_instance(
@@ -454,7 +454,7 @@ async def test_sync_status_triggers_recreate_on_drift(
 
     launches: list[Any] = []
 
-    async def _fake_launch(spec: Any, namespace: str) -> LaunchResult:
+    async def _fake_launch(spec: Any, namespace: str, **_kw: Any) -> LaunchResult:
         launches.append((spec, namespace))
         return LaunchResult(
             instance_id=222,

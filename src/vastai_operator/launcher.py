@@ -13,13 +13,18 @@ from typing import Any
 from .resolver import (
     OrderPick,
     TemplateSpec,
-    fetch_order_pick,
+    fetch_order_candidates,
     fetch_template,
     resolve_api_key,
 )
+from .template_policy import override_findings
 from .vast_client import VastAPIError, VastClient
 
 logger = logging.getLogger(__name__)
+
+# Offers tried per launch when the API refuses one (taken, host gone). Each
+# refusal is a 4xx, so nothing is rented; the bound only caps API calls.
+MAX_OFFER_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -34,14 +39,40 @@ class LaunchError(RuntimeError):
     """Raised when launching a Vast.ai instance from a VastInstance spec fails."""
 
 
+def was_launched(status: dict[str, Any]) -> bool:
+    """True once a rental has been launched for this VastInstance at least once.
+
+    Tells "no instanceId because the first launch is still being retried by
+    on_create" apart from "no instanceId because a replacement launch failed
+    after the old rental was destroyed". Only the second is the sync timer's to
+    relaunch; acting on the first would race on_create into a double rental.
+    resolvedTemplate covers instances launched before lastLaunchTime existed.
+    """
+    return bool(status.get("lastLaunchTime") or status.get("resolvedTemplate"))
+
+
 def _merge_env(template: TemplateSpec, spec: dict[str, Any]) -> dict[str, str]:
     merged = dict(template.env)
     merged.update(dict(spec.get("envOverrides") or {}))
     return merged
 
 
-async def launch_instance(spec: dict[str, Any], namespace: str) -> LaunchResult:
-    """Resolve refs, pick cheapest offer, create Vast.ai instance.
+async def launch_instance(
+    spec: dict[str, Any],
+    namespace: str,
+    exclude_offers: set[int] | frozenset[int] = frozenset(),
+    avoid_offers: set[int] | frozenset[int] = frozenset(),
+    exclude_hosts: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+) -> LaunchResult:
+    """Resolve refs, pick the cheapest usable offer, create the Vast.ai instance.
+
+    ``exclude_offers`` are offers this VastInstance already rents (a
+    replacement runs next to the serving rental); ``avoid_offers`` are tried
+    last (the machine a restart is moving away from). When Vast.ai refuses an
+    offer with a 4xx -- it was taken since the Order's last search -- the next
+    cheapest is tried, up to MAX_OFFER_ATTEMPTS. Any other failure stops at
+    once: after a 5xx or a timeout the rental may exist, and trying another
+    offer could pay for two.
 
     Caller is responsible for writing the returned IDs onto the owning
     VastInstance status (via kopf patch or CustomObjectsApi).
@@ -50,46 +81,64 @@ async def launch_instance(spec: dict[str, Any], namespace: str) -> LaunchResult:
     order_ref = spec["orderRef"]
 
     template = fetch_template(namespace, template_ref["name"])
+    refused = override_findings(dict(spec.get("envOverrides") or {}), template.policy)
+    if refused:
+        if template.policy.enforce:
+            raise LaunchError("; ".join(refused))
+        logger.warning("Launching despite template policy: %s", "; ".join(refused))
     # offerId pins a specific offer (VastInstanceGroup spreads replicas across
-    # distinct offers); absent → cheapest.
-    pick = fetch_order_pick(
-        namespace, order_ref["name"], offer_id=order_ref.get("offerId")
+    # distinct offers); absent → cheapest first.
+    candidates = fetch_order_candidates(
+        namespace, order_ref["name"], offer_id=order_ref.get("offerId"),
+        exclude=set(exclude_offers), avoid=set(avoid_offers), exclude_hosts=set(exclude_hosts),
     )
 
     api_key = resolve_api_key(spec, namespace)
     client = VastClient(api_key=api_key)
-    try:
-        instance_id = await client.create_instance(
-            offer_id=pick.offer_id,
-            # Always send the image/onstart even when launching by template
-            # hash: the SDK serializes missing values as JSON null, and the
-            # Vast.ai backend takes the payload over the template, so a null
-            # image produces a broken docker reference on the host.
-            image=template.image,
-            disk_gb=template.disk_gb,
-            env=_merge_env(template, spec),
-            onstart=template.onstart,
-            ssh_key=template.ssh_key,
-            runtype=template.runtype,
-            template_hash_id=template.template_hash_id,
-            bid_price_per_hour=(
-                pick.bid_price_per_hour if pick.rental_type == "interruptible" else None
-            ),
+    refusals: list[str] = []
+    for pick in candidates[:MAX_OFFER_ATTEMPTS]:
+        try:
+            instance_id = await _create(client, template, spec, pick)
+        except VastAPIError as exc:
+            if not exc.rejected:
+                raise LaunchError(f"Vast.ai create failed: {exc}") from exc
+            logger.warning("Offer %s refused (%s); trying the next one", pick.offer_id, exc)
+            refusals.append(f"offer {pick.offer_id}: {exc}")
+            continue
+        logger.info(
+            "Launched VastInstance ns=%s template=%s order=%s offer=%s id=%s",
+            namespace,
+            template.resolved_marker,
+            pick.resolved_marker,
+            pick.offer_id,
+            instance_id,
         )
-    except VastAPIError as exc:
-        raise LaunchError(f"Vast.ai create failed: {exc}") from exc
+        return LaunchResult(
+            instance_id=instance_id,
+            offer_id=pick.offer_id,
+            template=template,
+            order=pick,
+        )
+    raise LaunchError("Vast.ai create failed: " + "; ".join(refusals))
 
-    logger.info(
-        "Launched VastInstance ns=%s template=%s order=%s offer=%s id=%s",
-        namespace,
-        template.resolved_marker,
-        pick.resolved_marker,
-        pick.offer_id,
-        instance_id,
-    )
-    return LaunchResult(
-        instance_id=instance_id,
+
+async def _create(
+    client: VastClient, template: TemplateSpec, spec: dict[str, Any], pick: OrderPick
+) -> int:
+    return await client.create_instance(
         offer_id=pick.offer_id,
-        template=template,
-        order=pick,
+        # Always send the image/onstart even when launching by template
+        # hash: the SDK serializes missing values as JSON null, and the
+        # Vast.ai backend takes the payload over the template, so a null
+        # image produces a broken docker reference on the host.
+        image=template.image,
+        disk_gb=template.disk_gb,
+        env=_merge_env(template, spec),
+        onstart=template.onstart,
+        ssh_key=template.ssh_key,
+        runtype=template.runtype,
+        template_hash_id=template.template_hash_id,
+        bid_price_per_hour=(
+            pick.bid_price_per_hour if pick.rental_type == "interruptible" else None
+        ),
     )

@@ -208,7 +208,7 @@ async def test_recreate_calls_launcher_and_patches_status(
     from vastai_operator.launcher import LaunchResult
     from vastai_operator.resolver import OrderPick, TemplateSpec
 
-    async def _fake_launch(spec: dict[str, Any], ns: str) -> LaunchResult:
+    async def _fake_launch(spec: dict[str, Any], ns: str, **_kw: Any) -> LaunchResult:
         return LaunchResult(
             instance_id=4242,
             offer_id=11,

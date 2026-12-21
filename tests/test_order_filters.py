@@ -237,6 +237,30 @@ async def test_interruptible_falls_back_to_on_demand(
     assert "fell back" in patch_obj.status["message"]
 
 
+async def test_interruptible_falls_back_when_placement_rejects_every_bid(
+    monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
+) -> None:
+    """Bid offers exist but all are over budget: on-demand is searched too."""
+    from vastai_operator.handlers import order
+
+    client = _MarketClient({"interruptible": [_offer(7, 0.9)], "on-demand": [_offer(9, 0.3)]})
+    monkeypatch.setattr(order, "_client_for", lambda spec, ns: client)
+    await order.on_create(
+        spec={
+            "gpu": {"names": ["RTX_4090"]},
+            "placement": {"maxHourlyCostUSD": 0.5},
+            "rental": {"type": "interruptible", "fallbackToOnDemand": True},
+        },
+        patch=patch_obj,
+        namespace="default",
+        logger=logging.getLogger("test"),
+    )
+    assert patch_obj.status["phase"] == "Ready"
+    assert patch_obj.status["rentalTypeInUse"] == "on-demand"
+    assert patch_obj.status["fellBackToOnDemand"] is True
+    assert patch_obj.status["cheapestOfferId"] == 9
+
+
 async def test_interruptible_no_fallback_stays_nomatch(
     monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
 ) -> None:
@@ -318,11 +342,11 @@ async def test_launcher_forwards_bid_price(monkeypatch: pytest.MonkeyPatch) -> N
     )
     monkeypatch.setattr(
         launcher,
-        "fetch_order_pick",
-        lambda ns, name, offer_id=None: OrderPick(
+        "fetch_order_candidates",
+        lambda ns, name, offer_id=None, **_kw: [OrderPick(
             name="o", generation=1, offer_id=77, price_per_hour=0.12,
             rental_type="interruptible", bid_price_per_hour=0.2,
-        ),
+        )],
     )
     monkeypatch.setattr(launcher, "resolve_api_key", lambda spec, ns: "k")
 
@@ -357,8 +381,10 @@ async def test_launcher_no_bid_for_on_demand(monkeypatch: pytest.MonkeyPatch) ->
     )
     monkeypatch.setattr(
         launcher,
-        "fetch_order_pick",
-        lambda ns, name, offer_id=None: OrderPick(name="o", generation=1, offer_id=77, price_per_hour=0.12),
+        "fetch_order_candidates",
+        lambda ns, name, offer_id=None, **_kw: [
+            OrderPick(name="o", generation=1, offer_id=77, price_per_hour=0.12)
+        ],
     )
     monkeypatch.setattr(launcher, "resolve_api_key", lambda spec, ns: "k")
 

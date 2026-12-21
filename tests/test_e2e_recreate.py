@@ -73,6 +73,11 @@ class FakeVast:
         """Host takes the machine back: instance disappears entirely."""
         self.instances.pop(instance_id, None)
 
+    def fail_start(self, instance_id: int, message: str) -> None:
+        """Host could not start the container (Vast.ai keeps status "created")."""
+        self.instances[instance_id]["status"] = "created"
+        self.instances[instance_id]["container_error"] = message
+
     def outbid(self, instance_id: int) -> None:
         """Someone outbids us: Vast.ai pauses the instance (stopped)."""
         self.instances[instance_id]["status"] = "stopped"
@@ -118,6 +123,7 @@ class FakeVastClient:
             id=instance_id, status=raw["status"], public_ip=raw["public_ip"],
             ssh_port=22, dph_total=0.1, ports=raw.get("ports"),
             end_date=raw.get("end_date"),
+            container_error=raw.get("container_error"),
         )
 
     async def destroy_instance(self, instance_id: int) -> None:

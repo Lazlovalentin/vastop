@@ -24,6 +24,19 @@ cloud:
   searches the bid market; `rental.fallbackToOnDemand: true` reruns the search
   on-demand when zero bid offers match. The market actually used is published
   to `status.rentalTypeInUse` (+ `fellBackToOnDemand`, `effectiveBidPerHour`).
+  `spec.placement` (`placement.py`) post-filters the results: `region`
+  preset (`us-east`/`us-central`/`us-west`/`us`/`ca-east`/`ca-west`/`eu`),
+  `allowedCountries`/`allowedSubdivisions` (hard), `preferredSubdivisions`
+  (soft, ranked first, never above budget), `unknownLocation: reject`,
+  `maxHourlyCostUSD`, `spreadBy: [machineId, hostId]` (enforced by the group)
+  and `fallbackRegions` (tried in order only when the primary has zero
+  acceptable offers). Countries stay the server-side filter (the search asks
+  for the union of the region's and the fallbacks' countries). Status gains
+  per-offer `country`/`subdivision`/`preferred`/`machineId`/`hostId`, plus
+  `region`, `regionInUse`, `fellBackToRegion`, `rejectedOffers` (count per
+  reason). `matchingOffers` is published **best-first**, not price-first, and
+  `cheapestOfferId` is the best-ranked offer (the pick), not necessarily the
+  lowest price.
 - **`VastTemplate`** — *managed server-side Vast.ai template*. Its controller
   registers a real template at Vast.ai via `create_template`, stores the
   returned `hash_id` + numeric `id` in `.status`. **On spec change, the
@@ -37,7 +50,15 @@ cloud:
   (uses numeric id; Vast.ai rejects hash-only delete). `VastInstance` launches
   via `template_hash`, so the Vast.ai-side template is the single source of
   truth at launch time. Resolver waits for `status.phase=Ready` before
-  allowing Instance launch.
+  allowing Instance launch. Since 0.5 (O02) templates are versioned
+  releases: `spec.policy` (`template_policy.py`) rejects mutable tags, secret
+  values in env, inline registry passwords (`enforce: true` → phase
+  `Invalid`, nothing registered); the controller adopts an identical
+  existing template instead of creating a duplicate, verifies the readback
+  (`status.specHash`, `drift`, phase `Drifted`), keeps `spec.retainPrevious`
+  old versions in `status.previousTemplates` and deletes an older one only
+  when no VastInstance marker and no account rental still uses it. Delete is
+  refused (TemporaryError) while anything references the template.
 - **`VastInstance`** — the *actual rental*. Its controller resolves
   `spec.templateRef` and `spec.orderRef` (same namespace only), picks the
   cheapest offer from the Order's status, and launches an instance using the
@@ -94,7 +115,13 @@ cloud:
   carries arbitrary child VastInstance spec fields. Phases: `Ready` (all
   replicas Running), `Scaling`, `Degraded` (fewer distinct offers than
   replicas). Deleting the group GC-deletes children → their finalizers destroy
-  the rentals (no explicit group on_delete needed).
+  the rentals (no explicit group on_delete needed). With the Order's
+  `placement.spreadBy`, two children never share a machine/host: the group
+  counts what each child rents (`status.hostId`/`machineId`, also the
+  `rollover*` replacement) or, before launch, its pinned offer. `spec.maxSurge`
+  (default 1) is injected into every child as `spec.surge`; a child asks
+  `surge.acquire` before launching a blue-green or rollover replacement and
+  waits (`status.replacementWait`) while the group is at the limit.
 
 Built on:
 
@@ -214,6 +241,12 @@ required before changing behavior:
      Template's spec was patched after launch and `spec.recreateOnTemplateUpdate`
      is true, destroy the current Vast.ai instance and call
      `_launch_and_patch` to provision a new one with the new image/env/etc.
+     A new generation with the **same** Vast.ai hash (`status.resolvedTemplateHash`,
+     e.g. a `policy`/`retainPrevious` edit) is not drift: the marker is just
+     moved forward. `fetch_template` refuses (TemporaryError) while the
+     Template's `syncedGeneration` lags its generation, so no launch takes the
+     old hash under the new marker. No drift check runs while a rollover or
+     blue-green replacement is in flight.
      (b) Otherwise mirror Vast.ai live state into `.status` (incl.
      `rentalEndTime` from `end_date`).
      (c) Persist `status.healthExternalPort` (the Vast.ai port mapping for
@@ -294,7 +327,26 @@ required before changing behavior:
     `resolver.fetch_order_pick(..., offer_id=)` honors it (else cheapest). A
     *launched* child (has `status.instanceId`) is never reassigned even though
     its rented offer is no longer in the pool. No group on_delete — k8s GC +
-    child finalizers handle teardown.
+    child finalizers handle teardown. Every reconcile re-patches
+    `spec.surge = {group, maxSurge, spreadBy}` on children that differ, so
+    groups from before 0.5 get gating too. `placeable` (Degraded vs Scaling)
+    counts launched children plus distinct free offers: a rented offer leaves
+    the search.
+
+5h. **`placement.py`** — kopf-free region/country/subdivision rules for
+    `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`
+    returns accepted (best-first), rejection counts and the region used.
+
+5i. **`surge.py`** — `acquire` (in-process claim per group, TTL 120s, plus
+    siblings' in-flight `rolloverInstanceId`) gates blue-green/rollover
+    replacements to `maxSurge`; `sibling_occupancy` returns sibling offers and,
+    only for the Order's `spreadBy` fields, sibling hosts/machines. Initial
+    launch, restart and replacement all exclude them.
+
+5j. **`template_policy.py`** — `spec_findings` / `account_env_findings` for
+    `VastTemplate.spec.policy`. Spec findings with `enforce` → phase `Invalid`
+    until the spec changes; inherited account env → `Invalid` until the env
+    var is gone (the verify timer re-checks).
 
 5c. **`slack.py`** — minimal incoming-webhook client. `SlackMessage`
     dataclass + `send()` (httpx POST) + `render(template, **tokens)` that
@@ -399,6 +451,24 @@ and is set directly by the handler.
   `_seed_cr` (pass `instance_spec_extra` for healthCheck/rollover), mutate
   `FakeVast` (`reclaim`/`outbid`/`add_offer`/`remove_offer`/`set_expiry`/
   `set_ports`), then `_tick_*` in the order the real timers would fire.
+- `tests/fakevast/` is a stdlib HTTP fake of the Vast.ai API (offers,
+  bundles search, asks create, instances, templates, secrets) with an admin
+  API for fault injection (`/_admin/faults/`: create status/delay, boot time,
+  unhealthy workers). Every instance gets a real HTTP health listener. It
+  reproduces live quirks: rented offers disappear from search, country
+  filter matches `"State, CC"`, `runtype=args` + onstart breaks the
+  container. `tests/test_wire_fakevast.py` runs the *real* SDK against it
+  in-process (what goes over the wire, how many PUTs a slow create sends).
+- `tests/e2e_kind/` runs the operator image in kind against fakevast (set
+  `VASTOP_E2E_KIND=<kind context>`; refuses non-kind contexts). The SDK
+  honours `VAST_URL`, so the chart only needs `extra_env`. Real Vast.ai:
+  `VASTOP_REAL_VAST=1` runs `test_real_vast.py` (rents one cheap verified
+  machine, BlueGreen template change, destroys only what it created and
+  asserts pre-existing rentals are untouched). Rebuild + `kind load` the
+  images before running.
+- `tests/fixtures/offers_rtx5090_anonymized.json` holds 53 real RTX 5090
+  offers with ids/hosts/machines remapped and no IPs; placement tests run
+  on it.
 
 ## Things that will bite you
 
@@ -472,6 +542,33 @@ and is set directly by the handler.
   value; treating that as a termination would notify (and possibly recreate)
   on every healthy handoff. If you re-add id-change detection, exclude these
   planned-swap paths.
+- **Every recreate path clears `instanceId` before launching, and the sync
+  timer finishes the job.** Template drift, ref change and restart all destroy
+  the old rental, set `status.instanceId = None`, then launch. If the launch
+  fails, `sync_status` → `_relaunch_if_pending` retries on later ticks whenever
+  `instanceId` is empty and `launcher.was_launched(status)` is true. The
+  `was_launched` guard is what keeps the timer from racing a still-retrying
+  `on_create` into a double rental — do not relax it. For the same reason
+  `on_update` swallows a launch failure instead of raising: kopf would replay
+  the diff and destroy whatever the timer relaunched meanwhile.
+- **One owner per relaunch.** `spec.restartPolicy: Always`
+  (`RestartConfig`, `_restart_reason`, `_restart`) makes the VastInstance
+  controller replace the rental itself (not found / `workerHealthy=false` /
+  Stopped|Failed held past `restartGraceSeconds`, measured from
+  `status.phaseTransitionTime`; `minRestartIntervalSeconds` is the floor
+  between launches). `alert._do_recreate` therefore returns `None` when the
+  instance has `restartPolicy: Always` or a pending relaunch — the alert only
+  notifies. If you add another component that launches, give it the same check.
+- **A destroy that fails must stop the recreate.** `destroy_instance` already
+  treats 404 as success, so any `VastAPIError` from it means the rental may be
+  alive; drift and restart raise `TemporaryError` rather than launch a second
+  one. `_is_not_found` trusts `exc.response.status_code` and only falls back to
+  text with URLs stripped — the URL carries the instance id and the API key,
+  either of which can contain "404".
+- **VastAlert cooldown defers, it does not drop.** Inside the cooldown `watch`
+  leaves `lastObserved*` untouched so the transition is still a transition on
+  the first tick after it. Writing them first consumes the edge and the event
+  never fires.
 - **VastAlert recreate bypasses the VastInstance handler.** It calls
   `launch_instance` directly and `patch_namespaced_custom_object_status` on
   the VastInstance. The Instance handler's `@on.update` won't fire because
@@ -528,12 +625,21 @@ These have been exercised end-to-end against a real Vast.ai account.
   `jupyter`, `jupyter_proxy`, `args`. For `ssh` Vast.ai injects its own sshd
   and the container stays up. For `args` you must supply an `onstart` that
   blocks (e.g. `sleep infinity`) or the container exits immediately.
-- **Bad offer trap.** When Vast.ai returns 400 for `create_instance` on the
-  `cheapestOfferId` (offer taken, region unavailable, etc.), the operator
-  retries the *same* offer until the Order's next refresh cycle (default 5
-  min). It does not advance to the second-cheapest. Workaround until fixed:
-  drop the Order's `refreshIntervalSeconds`, or implement offer skip on
-  `create_instance` failure.
+- **Offer fallback only on a 4xx.** `launch_instance` tries up to
+  `MAX_OFFER_ATTEMPTS` candidates, moving on only when Vast.ai *rejects* an
+  offer (`VastAPIError.rejected`, any 4xx). A 5xx or a timeout stops at once:
+  the rental may exist. `create_instance`/`create_template` use an SDK with
+  `retry=1` (`_sdk_once`) because the SDK otherwise retries a timed-out
+  PUT /asks/ and rents twice (the retry then gets a 400 that looks like a
+  rejection). Reads keep the retrying SDK.
+- **`runtype=args` + onstart breaks the container.** Vast.ai uses `onstart`
+  as the container entrypoint *as one argv element* (`exec: "python3
+  /x.py": no such file`), even when an `args` list is sent too, and leaves
+  `actual_status=created` forever. Seen live 2026-12-21. The operator sends
+  the command only as `args=["sh","-c",onstart]` with a null onstart, and
+  registers `args` templates without onstart. `InstanceState.container_error`
+  (status_msg markers) turns such a container into phase `Failed` with
+  message "Container failed to start: …" instead of an endless `Creating`.
 - **Instance pre-create cost.** Kopf's `@on.create` for VastInstance runs
   almost immediately after `kubectl apply`. If the spec is wrong (missing
   Template, bad image), the *first* attempt may still cause `create_instance`
@@ -597,7 +703,13 @@ These have been exercised end-to-end against a real Vast.ai account.
 - For `runtype=args` you must pass the container command explicitly
   (`create_instance(..., args=[...])`); the image's own `CMD` is not enough.
   Verified live: `args=["python3", "/healthserver.py"]` →
-  `status_msg: "success, running <image>"`.
+  `status_msg: "success, running <image>"`. Do not also send `onstart` (see
+  "runtype=args + onstart" above).
+- Offer `geolocation` is `"State, CC"` for US/Canada and `"Country, CC"`
+  elsewhere; offers carry `machine_id`, `host_id`; several offers can share
+  one host. `show_instances` rows carry `label`, `template_hash_id`,
+  `template_id`, `host_id`, `machine_id`, `geolocation`. Template readback
+  returns registry login user/pass in clear text — never log it.
 
 ## TODO (not finished in the 2026-06-12 session)
 
@@ -624,10 +736,6 @@ These have been exercised end-to-end against a real Vast.ai account.
   destroys old rental and relaunches) hasn't been run end-to-end. Needs a
   real Slack webhook secret. Also visually confirm the Vast.ai-logo context
   block renders in Slack (only mock-tested).
-- **Bad offer trap (pre-existing).** On `create_instance` 400 for the
-  cheapest offer, advance to the next-cheapest from
-  `status.matchingOffers` instead of retrying the same offer until the next
-  Order refresh.
 - **Pre-upgrade instances lack `status.lastLaunchTime`**, so
   `healthCheck.initialDelaySeconds` is skipped for them and probing starts
   immediately. Harmless (threshold still applies) but worth backfilling on

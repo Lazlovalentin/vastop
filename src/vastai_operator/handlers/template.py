@@ -1,9 +1,19 @@
 """Handlers for VastTemplate — manage a server-side Vast.ai template.
 
 Lifecycle:
-  on_create     → SDK create_template, save hash_id + numeric id to status.
-  on_update     → SDK update_template against status.vastTemplateHash.
-  on_delete     → SDK delete_template using status.vastTemplateHash.
+  on_create  → check policy, adopt an identical template left by a lost
+               answer or create one, read it back, record hash + id.
+  on_update  → same for the new spec. The previous Vast.ai template is kept
+               (``status.previousTemplates``) for rollback and deleted later,
+               once nothing runs from it and more than ``retainPrevious``
+               newer releases exist.
+  timer      → re-read the current template (drift, external deletion),
+               report inherited account env vars, prune retired templates.
+  on_delete  → refuse while a VastInstance or any rental on the account still
+               uses one of this resource's templates; then delete them all.
+
+Vast.ai's PUT /template/ rejects callers whose id is not in ``creator_id``
+(the SDK never sets it), so a spec change always registers a new template.
 """
 
 from __future__ import annotations
@@ -14,6 +24,7 @@ import logging
 from typing import Any
 
 import kopf
+from kubernetes import client as k8s_client
 
 from ..config import CONFIG
 from ..resolver import (
@@ -22,15 +33,31 @@ from ..resolver import (
     read_secret_value,
     resolve_api_key,
 )
+from ..template_policy import (
+    TemplatePolicy,
+    account_env_findings,
+    drift,
+    normalize_readback,
+    normalize_request,
+    spec_findings,
+    spec_hash,
+)
+from ..timeutils import seconds_since
 from ..vast_client import VastAPIError, VastClient
 
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
 PLURAL = "vasttemplates"
 
+DEFAULT_RETAIN_PREVIOUS = 1
+
 
 def _client_for(spec: dict[str, Any], namespace: str) -> VastClient:
     return VastClient(api_key=resolve_api_key(spec, namespace))
+
+
+def _custom() -> k8s_client.CustomObjectsApi:
+    return k8s_client.CustomObjectsApi()
 
 
 def _extract_hash(raw: dict[str, Any]) -> tuple[str | None, int | None]:
@@ -70,6 +97,9 @@ def _resolve_image_login(spec: dict[str, Any], namespace: str) -> str | None:
     of them secret, unreadable and unwritable without the decryption key.
     imageLoginSecretRef sources it the way apiKeySecretRef already does, so a
     template can stay plain YAML.
+
+    Vast.ai returns the stored user and password to anyone holding the API
+    key (template readback), so the credential must be a read-only pull token.
     """
     ref = spec.get("imageLoginSecretRef")
     if not ref:
@@ -91,11 +121,135 @@ def _kwargs_from_spec(
         "disk_gb": int(spec.get("diskGB", 32)),
         "env": dict(spec.get("env") or {}),
         "ports": [int(p) for p in (spec.get("ports") or [])],
-        "onstart": spec.get("onstart"),
+        # runtype=args: Vast.ai runs the template's onstart as the container
+        # entrypoint (one argv element), so the command travels only as the
+        # instance's args list. Seen live 2026-12-21.
+        "onstart": None if spec.get("runtype", "ssh") == "args" else spec.get("onstart"),
         "description": spec.get("description"),
         "private": bool(spec.get("private", True)),
         "image_login": _resolve_image_login(spec, namespace),
     }
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.UTC).isoformat()
+
+
+
+async def _register(
+    client: VastClient,
+    kwargs: dict[str, Any],
+    logger: logging.Logger,
+) -> tuple[str, int | None, bool]:
+    """Adopt an identical template already on the account, else create one.
+
+    A create whose answer was lost (timeout, dropped connection) may still
+    have registered the template. Retrying blindly leaves an orphan on the
+    account for every lost answer, so first look for a template with the same
+    name and the same normalized content. Returns (hash, id, adopted).
+    """
+    wanted = normalize_request(kwargs)
+    with contextlib.suppress(VastAPIError):
+        for row in await client.find_templates(kwargs["name"]):
+            if not drift(wanted, normalize_readback(row)) and row.get("hash_id"):
+                logger.info("Adopting existing Vast.ai template %s", row["hash_id"])
+                return str(row["hash_id"]), _int_or_none(row.get("id")), True
+
+    raw = await client.create_template(**kwargs)
+    hash_id, template_id = _extract_hash(raw)
+    if not hash_id:
+        # Only the shape is reported: the response echoes env values.
+        raise VastAPIError(f"create_template response has no hash (keys: {sorted(raw)})")
+    return hash_id, template_id, False
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _verify(
+    client: VastClient, hash_id: str, kwargs: dict[str, Any]
+) -> list[str] | None:
+    """Fields where Vast.ai's copy differs from what we sent; None = template missing."""
+    row = await client.get_template(hash_id)
+    if row is None:
+        return None
+    return drift(normalize_request(kwargs), normalize_readback(row))
+
+
+def _write_registered(
+    patch: kopf.Patch,
+    *,
+    hash_id: str,
+    template_id: int | None,
+    kwargs: dict[str, Any],
+    generation: int,
+    differences: list[str] | None,
+    adopted: bool,
+) -> None:
+    patch.status["vastTemplateHash"] = hash_id
+    if template_id is not None:
+        patch.status["vastTemplateId"] = template_id
+    patch.status["specHash"] = spec_hash(normalize_request(kwargs))
+    patch.status["syncedGeneration"] = generation
+    patch.status["lastSyncTime"] = _now()
+    patch.status["lastVerifyTime"] = _now()
+    verb = "Adopted" if adopted else "Created"
+    if differences is None:
+        patch.status["phase"] = "Failed"
+        patch.status["drift"] = ["template not found on Vast.ai after create"]
+        patch.status["message"] = f"{verb} {hash_id} but Vast.ai does not return it"
+    elif differences:
+        # Stop here: instances must not launch from a template that is not
+        # what the manifest says.
+        patch.status["phase"] = "Drifted"
+        patch.status["drift"] = differences
+        patch.status["message"] = f"{verb} {hash_id}; Vast.ai stored something else"
+    else:
+        patch.status["phase"] = "Ready"
+        patch.status["drift"] = []
+        patch.status["message"] = f"{verb} Vast.ai template {hash_id}"
+
+
+def _check_policy(spec: dict[str, Any], patch: kopf.Patch) -> TemplatePolicy:
+    """Record findings; with policy.enforce, refuse to register the template."""
+    policy = TemplatePolicy.from_spec(spec)
+    findings = spec_findings(spec, policy)
+    patch.status["policyFindings"] = findings
+    if findings and policy.enforce:
+        patch.status["phase"] = "Invalid"
+        patch.status["message"] = "Rejected by spec.policy: " + "; ".join(findings)
+        raise kopf.PermanentError(patch.status["message"])
+    return policy
+
+
+async def _register_and_verify(
+    spec: dict[str, Any],
+    meta: dict[str, Any],
+    patch: kopf.Patch,
+    namespace: str,
+    name: str,
+    logger: logging.Logger,
+) -> tuple[str, int | None]:
+    _check_policy(spec, patch)
+    kwargs = _kwargs_from_spec(name, spec, namespace)
+    client = _client_for(spec, namespace)
+    try:
+        hash_id, template_id, adopted = await _register(client, kwargs, logger)
+        differences = await _verify(client, hash_id, kwargs)
+    except VastAPIError as exc:
+        patch.status["phase"] = "Failed"
+        patch.status["message"] = str(exc)
+        raise kopf.TemporaryError(str(exc), delay=60) from exc
+    _write_registered(
+        patch, hash_id=hash_id, template_id=template_id, kwargs=kwargs,
+        generation=int(meta.get("generation", 1)), differences=differences, adopted=adopted,
+    )
+    logger.info("Vast.ai template %s id=%s phase=%s", hash_id, template_id, patch.status["phase"])
+    return hash_id, template_id
 
 
 @kopf.on.create(GROUP, VERSION, PLURAL)
@@ -108,29 +262,8 @@ async def on_create(
     logger: logging.Logger,
     **_: Any,
 ) -> None:
-    client = _client_for(spec, namespace)
     patch.status["phase"] = "Pending"
-    try:
-        raw = await client.create_template(**_kwargs_from_spec(name, spec, namespace))
-    except VastAPIError as exc:
-        patch.status["phase"] = "Failed"
-        patch.status["message"] = str(exc)
-        raise kopf.TemporaryError(str(exc), delay=60) from exc
-
-    hash_id, template_id = _extract_hash(raw)
-    if not hash_id:
-        patch.status["phase"] = "Failed"
-        patch.status["message"] = f"Vast.ai response missing hash: {raw!r}"
-        raise kopf.TemporaryError("missing hash in create_template response", delay=60)
-
-    patch.status["phase"] = "Ready"
-    patch.status["vastTemplateHash"] = hash_id
-    if template_id is not None:
-        patch.status["vastTemplateId"] = template_id
-    patch.status["syncedGeneration"] = int(meta.get("generation", 1))
-    patch.status["lastSyncTime"] = dt.datetime.now(dt.UTC).isoformat()
-    patch.status["message"] = f"Created Vast.ai template {hash_id}"
-    logger.info("Created Vast.ai template hash=%s id=%s", hash_id, template_id)
+    await _register_and_verify(spec, meta, patch, namespace, name, logger)
 
 
 @kopf.on.update(GROUP, VERSION, PLURAL, field="spec")
@@ -144,47 +277,173 @@ async def on_update(
     logger: logging.Logger,
     **_: Any,
 ) -> None:
-    """Replace strategy: Vast.ai's PUT /template rejects updates from anyone but
-    the original creator id, and the SDK doesn't populate that field. To keep
-    behaviour predictable we *recreate* the Vast.ai template (new hash) on every
-    spec change, then delete the old one. The Instance controller's drift
-    detector picks up the new generation marker and recreates the rental.
-    """
+    """Register the new release; keep the previous one for rollback."""
     old_hash = status.get("vastTemplateHash")
     old_id = status.get("vastTemplateId")
-    client = _client_for(spec, namespace)
+    new_hash, _new_id = await _register_and_verify(spec, meta, patch, namespace, name, logger)
 
-    try:
-        raw = await client.create_template(**_kwargs_from_spec(name, spec, namespace))
-    except VastAPIError as exc:
-        patch.status["phase"] = "Failed"
-        patch.status["message"] = str(exc)
-        raise kopf.TemporaryError(str(exc), delay=60) from exc
+    # A revert re-adopts a retired version: it is current again, not retired.
+    previous = [e for e in status.get("previousTemplates") or [] if e.get("hash") != new_hash]
+    if old_hash and new_hash and old_hash != new_hash:
+        previous.insert(0, {
+            "hash": old_hash,
+            "id": old_id,
+            "generation": status.get("syncedGeneration"),
+            "retiredAt": _now(),
+        })
+        patch.status["message"] = f"{patch.status['message']} (previous {old_hash} retained)"
+    patch.status["previousTemplates"] = previous
+    await _prune_previous(spec, namespace, name, previous, patch, logger, current=new_hash)
 
-    new_hash, new_id = _extract_hash(raw)
-    if not new_hash:
-        patch.status["phase"] = "Failed"
-        patch.status["message"] = f"Vast.ai response missing hash: {raw!r}"
-        raise kopf.TemporaryError("missing hash in create_template response", delay=60)
 
-    patch.status["phase"] = "Ready"
-    patch.status["vastTemplateHash"] = new_hash
-    if new_id is not None:
-        patch.status["vastTemplateId"] = new_id
-    patch.status["syncedGeneration"] = int(meta.get("generation", 0))
-    patch.status["lastSyncTime"] = dt.datetime.now(dt.UTC).isoformat()
-    patch.status["message"] = f"Replaced Vast.ai template → {new_hash}"
-    logger.info(
-        "Replaced Vast.ai template: old=%s/%s → new=%s/%s",
-        old_hash, old_id, new_hash, new_id,
+@kopf.timer(GROUP, VERSION, PLURAL, interval=CONFIG.sync_interval_seconds, idle=30)
+async def reconcile(
+    spec: dict[str, Any],
+    status: dict[str, Any],
+    patch: kopf.Patch,
+    namespace: str,
+    name: str,
+    logger: logging.Logger,
+    **_: Any,
+) -> None:
+    hash_id = status.get("vastTemplateHash")
+    if not hash_id:
+        return
+    if status.get("phase") == "Invalid" and status.get("policyFindings"):
+        return  # the spec itself is rejected; only a spec edit changes that
+    await _prune_previous(
+        spec, namespace, name, list(status.get("previousTemplates") or []), patch, logger,
+        current=hash_id,
     )
+    since = seconds_since(status.get("lastVerifyTime"))
+    if since is not None and since < CONFIG.template_verify_seconds:
+        return
 
-    if old_hash or old_id:
+    client = _client_for(spec, namespace)
+    kwargs = _kwargs_from_spec(name, spec, namespace)
+    policy = TemplatePolicy.from_spec(spec)
+    try:
+        differences = await _verify(client, hash_id, kwargs)
+        account_keys = (
+            (await client.list_env_vars()).keys()
+            if policy.allowed_account_env is not None else ()
+        )
+    except VastAPIError as exc:
+        logger.warning("Template verify failed: %s", exc)
+        return
+    patch.status["lastVerifyTime"] = _now()
+    inherited = account_env_findings(account_keys, policy)
+    patch.status["inheritedAccountEnv"] = inherited
+    if not status.get("specHash"):
+        # Registered by an operator before 0.4: report, never block launches
+        # on an upgrade because of how an old version serialized the payload.
+        patch.status["drift"] = (
+            differences if differences is not None else ["template deleted on Vast.ai"]
+        )
+        return
+    if differences is None:
+        patch.status["phase"] = "Failed"
+        patch.status["drift"] = ["template deleted on Vast.ai"]
+        patch.status["message"] = f"Vast.ai template {hash_id} no longer exists"
+    elif differences:
+        patch.status["phase"] = "Drifted"
+        patch.status["drift"] = differences
+    elif inherited and policy.enforce:
+        patch.status["phase"] = "Invalid"
+        patch.status["message"] = "Rejected by spec.policy: " + "; ".join(inherited)
+    elif status.get("phase") in ("Drifted", "Failed", "Invalid"):
+        # Invalid here came from inherited account env that is now gone.
+        patch.status["phase"] = "Ready"
+        patch.status["drift"] = []
+        patch.status["message"] = f"Vast.ai template {hash_id} verified"
+
+
+
+def _instance_refs(namespace: str, name: str) -> list[dict[str, Any]]:
+    try:
+        listing: dict[str, Any] = _custom().list_namespaced_custom_object(
+            group=GROUP, version=VERSION, namespace=namespace, plural="vastinstances",
+        )
+        items: list[dict[str, Any]] = listing.get("items", [])
+    except k8s_client.ApiException as exc:
+        raise kopf.TemporaryError(f"Cannot list VastInstances: {exc}", delay=30) from exc
+    return [i for i in items if ((i.get("spec") or {}).get("templateRef") or {}).get("name") == name]
+
+
+def _generations_in_use(instances: list[dict[str, Any]], name: str) -> set[int]:
+    """Template generations live rentals were launched from ("name@gen" markers)."""
+    used: set[int] = set()
+    for inst in instances:
+        status = inst.get("status") or {}
+        for key in ("resolvedTemplate", "rolloverResolvedTemplate"):
+            marker = status.get(key) or ""
+            ref, _, gen = marker.partition("@")
+            if ref == name and gen.isdigit():
+                used.add(int(gen))
+    return used
+
+
+def _hashes_in_use(instances: list[dict[str, Any]]) -> set[str]:
+    """Template hashes VastInstances recorded at launch (0.5 and later)."""
+    return {
+        str(value)
+        for inst in instances
+        for key in ("resolvedTemplateHash", "rolloverResolvedTemplateHash")
+        if (value := (inst.get("status") or {}).get(key))
+    }
+
+
+async def _hashes_rented(client: VastClient) -> set[str]:
+    """Template hashes of every rental on the account, the operator's or not."""
+    return {
+        str(row["template_hash_id"])
+        for row in await client.list_instances()
+        if row.get("template_hash_id")
+    }
+
+
+async def _prune_previous(
+    spec: dict[str, Any],
+    namespace: str,
+    name: str,
+    previous: list[dict[str, Any]],
+    patch: kopf.Patch,
+    logger: logging.Logger,
+    current: str | None = None,
+) -> None:
+    """Delete retired templates beyond retainPrevious that nothing runs from.
+
+    ``current`` is never deleted, even if an older status lists it as retired.
+    """
+    if current and any(e.get("hash") == current for e in previous):
+        previous = [e for e in previous if e.get("hash") != current]
+        patch.status["previousTemplates"] = previous
+    keep = int(spec.get("retainPrevious", DEFAULT_RETAIN_PREVIOUS))
+    candidates = previous[keep:]
+    if not candidates:
+        return
+    try:
+        refs = _instance_refs(namespace, name)
+        in_use = _generations_in_use(refs, name)
+        client = _client_for(spec, namespace)
+        rented = await _hashes_rented(client) | _hashes_in_use(refs)
+    except (kopf.TemporaryError, VastAPIError) as exc:
+        logger.warning("Not pruning retired templates: %s", exc)
+        return
+
+    remaining = previous[:keep]
+    for entry in candidates:
+        gen = entry.get("generation")
+        if entry.get("hash") in rented or (gen is not None and int(gen) in in_use):
+            remaining.append(entry)
+            continue
         try:
-            await client.delete_template(hash_id=old_hash, template_id=old_id)
+            await client.delete_template(hash_id=entry.get("hash"), template_id=entry.get("id"))
+            logger.info("Deleted retired Vast.ai template %s", entry.get("hash"))
         except VastAPIError as exc:
-            # Old template lingers but new one is valid; log and continue.
-            logger.warning("Could not delete old template %s/%s: %s", old_hash, old_id, exc)
+            logger.warning("Could not delete retired template %s: %s", entry.get("hash"), exc)
+            remaining.append(entry)
+    patch.status["previousTemplates"] = remaining
 
 
 @kopf.on.delete(GROUP, VERSION, PLURAL)
@@ -192,14 +451,33 @@ async def on_delete(
     spec: dict[str, Any],
     status: dict[str, Any],
     namespace: str,
+    name: str,
     logger: logging.Logger,
     **_: Any,
 ) -> None:
-    hash_id = status.get("vastTemplateHash")
-    template_id = status.get("vastTemplateId")
-    if not hash_id and not template_id:
+    entries = [{"hash": status.get("vastTemplateHash"), "id": status.get("vastTemplateId")}]
+    entries += list(status.get("previousTemplates") or [])
+    entries = [e for e in entries if e.get("hash") or e.get("id")]
+    if not entries:
         logger.info("No vastTemplateHash/Id in status; nothing to delete on Vast.ai")
         return
+
+    users = [i["metadata"]["name"] for i in _instance_refs(namespace, name)]
+    if users:
+        raise kopf.TemporaryError(
+            f"VastTemplate {name} is still referenced by VastInstance(s) {sorted(users)}",
+            delay=30,
+        )
     client = _client_for(spec, namespace)
-    await client.delete_template(hash_id=hash_id, template_id=template_id)
-    logger.info("Deleted Vast.ai template hash=%s id=%s", hash_id, template_id)
+    try:
+        rented = await _hashes_rented(client)
+    except VastAPIError as exc:
+        raise kopf.TemporaryError(f"Cannot check rentals before delete: {exc}", delay=60) from exc
+    busy = sorted(str(e["hash"]) for e in entries if e.get("hash") in rented)
+    if busy:
+        raise kopf.TemporaryError(
+            f"Rentals on the account still run from template(s) {busy}", delay=60
+        )
+    for entry in entries:
+        await client.delete_template(hash_id=entry.get("hash"), template_id=entry.get("id"))
+        logger.info("Deleted Vast.ai template hash=%s id=%s", entry.get("hash"), entry.get("id"))

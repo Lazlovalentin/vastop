@@ -115,7 +115,7 @@ async def test_rollover_launches_replacement_inside_window(
 
     launched: list[str] = []
 
-    async def _launch(spec: dict[str, Any], ns: str) -> LaunchResult:
+    async def _launch(spec: dict[str, Any], ns: str, **_kw: Any) -> LaunchResult:
         launched.append(ns)
         return LaunchResult(
             instance_id=2222, offer_id=55,

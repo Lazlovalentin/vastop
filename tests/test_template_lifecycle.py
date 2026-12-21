@@ -171,17 +171,11 @@ async def test_update_template_jupyter_sets_use_jupyter_lab() -> None:
 
 
 async def test_template_on_create_stores_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.template_fakes import FakeTemplateClient
     from vastai_operator.handlers import template
-    from vastai_operator.vast_client import VastClient
 
-    class _FakeClient(VastClient):
-        def __init__(self) -> None:
-            pass
-
-        async def create_template(self, **_: Any) -> dict[str, Any]:
-            return {"hash_id": "abc123", "id": 4242}
-
-    monkeypatch.setattr(template, "_client_for", lambda spec, ns: _FakeClient())
+    fake = FakeTemplateClient()
+    monkeypatch.setattr(template, "_client_for", lambda spec, ns: fake)
 
     patch_obj = _Patch()
     await template.on_create(
@@ -193,80 +187,63 @@ async def test_template_on_create_stores_hash(monkeypatch: pytest.MonkeyPatch) -
         logger=logging.getLogger("test"),
     )
     assert patch_obj.status["phase"] == "Ready"
-    assert patch_obj.status["vastTemplateHash"] == "abc123"
-    assert patch_obj.status["vastTemplateId"] == 4242
+    assert patch_obj.status["vastTemplateHash"] == "hash-101"
+    assert patch_obj.status["vastTemplateId"] == 101
     assert patch_obj.status["syncedGeneration"] == 1
+    assert len(patch_obj.status["specHash"]) == 64
 
 
-async def test_template_on_update_replaces_via_create_then_delete(monkeypatch: pytest.MonkeyPatch) -> None:
-    """on_update strategy: create new template (new hash), then delete the old one.
+async def test_template_on_update_creates_new_and_retains_previous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spec change registers a new template and keeps the old one for rollback.
 
-    Reason: Vast.ai's PUT /template rejects updates from non-creator user ids and
-    the SDK doesn't populate creator_id. Create+delete avoids the broken path.
+    Vast.ai's PUT /template rejects updates from non-creator user ids and the
+    SDK doesn't populate creator_id, so every release is a new template.
     """
+    from tests.template_fakes import FakeInstances, FakeTemplateClient
     from vastai_operator.handlers import template
-    from vastai_operator.vast_client import VastClient
 
-    creates: list[dict[str, Any]] = []
-    deletes: list[dict[str, Any]] = []
-
-    class _FakeClient(VastClient):
-        def __init__(self) -> None:
-            pass
-
-        async def create_template(self, **kwargs: Any) -> dict[str, Any]:
-            creates.append(kwargs)
-            return {"hash_id": "new-hash", "id": 9999}
-
-        async def delete_template(self, **kwargs: Any) -> None:
-            deletes.append(kwargs)
-
-    monkeypatch.setattr(template, "_client_for", lambda spec, ns: _FakeClient())
+    fake = FakeTemplateClient()
+    fake.templates["old-hash"] = {"hash_id": "old-hash", "id": 4242, "name": "my-tmpl"}
+    monkeypatch.setattr(template, "_client_for", lambda spec, ns: fake)
+    monkeypatch.setattr(template, "_custom", lambda: FakeInstances())
 
     patch_obj = _Patch()
     await template.on_update(
         spec={"image": "ubuntu:24.04", "runtype": "ssh"},
-        status={"vastTemplateHash": "old-hash", "vastTemplateId": 4242, "phase": "Ready"},
+        status={"vastTemplateHash": "old-hash", "vastTemplateId": 4242, "phase": "Ready",
+                "syncedGeneration": 1},
         meta={"generation": 2},
         patch=patch_obj,
         namespace="default",
         name="my-tmpl",
         logger=logging.getLogger("test"),
     )
-    assert len(creates) == 1
-    assert creates[0]["image"] == "ubuntu:24.04"
-    assert len(deletes) == 1
-    assert deletes[0]["hash_id"] == "old-hash"
-    assert deletes[0]["template_id"] == 4242
+    assert len(fake.creates) == 1
+    assert fake.creates[0]["image"] == "ubuntu:24.04"
+    assert fake.deletes == [], "the previous release stays for rollback"
     assert patch_obj.status["phase"] == "Ready"
-    assert patch_obj.status["vastTemplateHash"] == "new-hash"
-    assert patch_obj.status["vastTemplateId"] == 9999
-    assert patch_obj.status["syncedGeneration"] == 2
+    assert patch_obj.status["previousTemplates"][0]["hash"] == "old-hash"
+    assert patch_obj.status["previousTemplates"][0]["generation"] == 1
 
 
 async def test_template_on_delete_uses_template_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.template_fakes import FakeInstances, FakeTemplateClient
     from vastai_operator.handlers import template
-    from vastai_operator.vast_client import VastClient
 
-    deleted: list[dict[str, Any]] = []
-
-    class _FakeClient(VastClient):
-        def __init__(self) -> None:
-            pass
-
-        async def delete_template(self, **kwargs: Any) -> None:
-            deleted.append(kwargs)
-
-    monkeypatch.setattr(template, "_client_for", lambda spec, ns: _FakeClient())
+    fake = FakeTemplateClient()
+    monkeypatch.setattr(template, "_client_for", lambda spec, ns: fake)
+    monkeypatch.setattr(template, "_custom", lambda: FakeInstances())
 
     await template.on_delete(
         spec={"image": "x"},
         status={"vastTemplateHash": "abc123", "vastTemplateId": 4242},
         namespace="default",
+        name="my-tmpl",
         logger=logging.getLogger("test"),
     )
-    assert deleted[0]["hash_id"] == "abc123"
-    assert deleted[0]["template_id"] == 4242
+    assert fake.deletes == [{"hash_id": "abc123", "template_id": 4242}]
 
 
 # ---------- Ubuntu image-tag drift recreates Instance ----------
@@ -320,7 +297,7 @@ async def test_image_tag_change_drives_instance_recreate(
 
     monkeypatch.setattr(instance, "_client_for", lambda spec, ns: _FakeClient())
 
-    async def _fake_launch(spec: dict[str, Any], namespace: str) -> LaunchResult:
+    async def _fake_launch(spec: dict[str, Any], namespace: str, **_kw: Any) -> LaunchResult:
         new_launches.append({"spec": spec, "ns": namespace})
         return LaunchResult(
             instance_id=2222,

@@ -1,0 +1,70 @@
+# Regional placement (O03): one VastOrder + one VastInstanceGroup per region.
+#
+# location.countries / the region's countries stay the server-side search
+# filter; placement then applies the hard limits (states/provinces, unknown
+# location, budget) and the soft preference (preferredSubdivisions) to the
+# results. Rejections are counted in status.rejectedOffers; the region the
+# offers actually came from is status.regionInUse (fellBackToRegion=true
+# after a fallback). spreadBy keeps two replicas off one physical host.
+apiVersion: vast.ai/v1alpha1
+kind: VastOrder
+metadata:
+  name: rtx5090-us-east
+spec:
+  gpu: {names: [RTX_5090], count: 1}
+  machine: {minDiskGB: 64, minDownloadMbps: 500, minReliability: 0.98}
+  price: {maxPerHour: 0.90}
+  placement:
+    region: us-east
+    preferredSubdivisions: [NJ, NY, PA, VA]
+    unknownLocation: reject
+    spreadBy: [machineId, hostId]
+    fallbackRegions: [us-central]
+    maxHourlyCostUSD: 0.90
+  maxResults: 30
+---
+apiVersion: vast.ai/v1alpha1
+kind: VastOrder
+metadata:
+  name: rtx5090-us-west
+spec:
+  gpu: {names: [RTX_5090], count: 1}
+  machine: {minDiskGB: 64, minDownloadMbps: 500, minReliability: 0.98}
+  price: {maxPerHour: 0.90}
+  placement:
+    region: us-west
+    preferredSubdivisions: [CA, OR, WA]
+    unknownLocation: reject
+    spreadBy: [machineId, hostId]
+    maxHourlyCostUSD: 0.90
+  maxResults: 30
+---
+apiVersion: vast.ai/v1alpha1
+kind: VastOrder
+metadata:
+  name: rtx5090-eu
+spec:
+  gpu: {names: [RTX_5090], count: 1}
+  machine: {minDiskGB: 64, minDownloadMbps: 500, minReliability: 0.98}
+  price: {maxPerHour: 0.90}
+  placement:
+    region: eu
+    # Narrower than the preset: data may only be processed in these countries.
+    allowedCountries: [DE, NL, FR, CZ, PL, SE]
+    unknownLocation: reject
+    spreadBy: [hostId]
+    maxHourlyCostUSD: 0.90
+  maxResults: 30
+---
+apiVersion: vast.ai/v1alpha1
+kind: VastInstanceGroup
+metadata:
+  name: worker-us-east
+spec:
+  replicas: 2
+  maxSurge: 1          # at most one extra rental during a blue-green update
+  templateRef: {name: worker}
+  orderRef: {name: rtx5090-us-east}
+  instanceTemplate:
+    updateStrategy: {type: BlueGreen, timeoutSeconds: 1200}
+    healthCheck: {port: 8080, path: /healthz}

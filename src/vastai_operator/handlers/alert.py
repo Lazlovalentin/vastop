@@ -20,7 +20,7 @@ from kubernetes import client as k8s_client
 
 from .. import slack
 from ..config import CONFIG
-from ..launcher import LaunchError, launch_instance
+from ..launcher import LaunchError, launch_instance, was_launched
 from ..resolver import resolve_api_key
 from ..timeutils import seconds_since
 from ..vast_client import VastAPIError, VastClient
@@ -188,10 +188,22 @@ async def _do_recreate(
         logger.warning("Cannot recreate: VastInstance %s no longer exists", instance_name)
         return None
     instance_spec = instance_obj.get("spec") or {}
+    instance_status = instance_obj.get("status") or {}
+
+    # One owner per relaunch. With restartPolicy: Always the VastInstance
+    # controller replaces the rental itself, and an instance that lost its id
+    # mid-replacement is relaunched by its sync timer. Launching here as well
+    # would rent a second machine for the same instance.
+    if instance_spec.get("restartPolicy") == "Always":
+        logger.info("VastInstance %s self-heals (restartPolicy=Always); not recreating", instance_name)
+        return None
+    if not instance_status.get("instanceId") and was_launched(instance_status):
+        logger.info("VastInstance %s relaunch is pending in its controller; not recreating", instance_name)
+        return None
 
     # The old rental may still be running (e.g. WorkerUnhealthy fires while
     # the container is up). Destroy it first so we don't pay for two.
-    old_id = (instance_obj.get("status") or {}).get("instanceId")
+    old_id = instance_status.get("instanceId")
     if old_id:
         try:
             client = VastClient(api_key=resolve_api_key(instance_spec, namespace))
@@ -209,8 +221,11 @@ async def _do_recreate(
         "status": {
             "instanceId": result.instance_id,
             "offerId": result.offer_id,
+            "hostId": result.order.host_id,
+            "machineId": result.order.machine_id,
             "phase": "Creating",
             "resolvedTemplate": result.template.resolved_marker,
+            "resolvedTemplateHash": result.template.template_hash_id,
             "resolvedOrder": result.order.resolved_marker,
             "message": f"Recreated by VastAlert from offer {result.offer_id}",
             "lastLaunchTime": dt.datetime.now(dt.UTC).isoformat(),
@@ -270,17 +285,22 @@ async def watch(
     event = _classify_event(enabled, status, instance_obj)
 
     patch.status["lastObservedAt"] = dt.datetime.now(dt.UTC).isoformat()
+
+    cooldown = int(spec.get("cooldownSeconds", 300))
+    if event is not None and _within_cooldown(status, cooldown, event):
+        # Deferred, not dropped: the observed state is left as it was, so the
+        # same transition is still a transition on the first tick after the
+        # cooldown. Recording it here would consume the edge and the event
+        # (and its recreate) would never fire.
+        logger.debug("Event %s deferred by cooldown", event)
+        return
+
     patch.status["lastObservedPhase"] = instance_status.get("phase")
     patch.status["lastObservedInstanceId"] = instance_status.get("instanceId")
     patch.status["lastObservedWorkerHealthy"] = instance_status.get("workerHealthy")
 
     if event is None:
         patch.status["phase"] = "Watching"
-        return
-
-    cooldown = int(spec.get("cooldownSeconds", 300))
-    if _within_cooldown(status, cooldown, event):
-        logger.debug("Event %s suppressed by cooldown", event)
         return
 
     await _fire_actions(

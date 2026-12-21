@@ -109,7 +109,7 @@ async def test_ref_change_launches_green_without_destroying_blue(
     client = _Client({1111: _state(1111)})
     monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
 
-    async def _launch(spec: Any, ns: str) -> LaunchResult:
+    async def _launch(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
         return _result()
 
     monkeypatch.setattr(instance, "launch_instance", _launch)
@@ -133,7 +133,7 @@ async def test_ref_change_replaces_stale_in_flight_green(
     client = _Client({1111: _state(1111), 2222: _state(2222)})
     monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
 
-    async def _launch(spec: Any, ns: str) -> LaunchResult:
+    async def _launch(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
         return _result(3333)
 
     monkeypatch.setattr(instance, "launch_instance", _launch)
@@ -158,7 +158,7 @@ async def test_drift_launches_green_and_keeps_blue(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
     monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
 
-    async def _launch(spec: Any, ns: str) -> LaunchResult:
+    async def _launch(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
         return _result()
 
     monkeypatch.setattr(instance, "launch_instance", _launch)
@@ -248,3 +248,187 @@ async def test_green_aborted_after_timeout(monkeypatch: pytest.MonkeyPatch) -> N
     assert patch.status["rolloverInstanceId"] is None
     assert patch.status["blueGreenFailedTemplate"] == "t@2"
     assert "aborted" in patch.status["message"].lower()
+
+
+def _stuck(iid: int) -> InstanceState:
+    """Seen live: the host gave up while loading the image."""
+    return InstanceState(
+        id=iid, status="loading", public_ip="5.6.7.8", ssh_port=None, dph_total=0.1,
+        intended_status="stopped",
+    )
+
+
+def test_start_failure_detection() -> None:
+    assert _stuck(1).start_failure is not None
+    assert _state(1).start_failure is None
+    booting = InstanceState(id=1, status="loading", public_ip=None, ssh_port=None,
+                            dph_total=0.1, intended_status="running")
+    assert booting.start_failure is None
+    paused = InstanceState(id=1, status="stopped", public_ip=None, ssh_port=None,
+                           dph_total=0.1, intended_status="stopped")
+    assert paused.start_failure is None, "a paused rental is not a failed start"
+
+
+async def test_green_that_cannot_start_is_dropped_and_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vastai_operator.handlers import instance
+
+    client = _Client({1111: _state(1111), 2222: _stuck(2222)})
+    patch = _Patch()
+    await instance._maybe_rollover(
+        spec=BG_SPEC, status=_in_flight(launched_ago=60), patch=patch, state=_state(1111),
+        client=client, namespace="default", logger=logger,
+    )
+    assert client.destroyed == [2222], "only the stuck green is destroyed"
+    assert patch.status["rolloverInstanceId"] is None
+    assert patch.status["replacementFailedOffers"] == [55]
+    assert "blueGreenFailedTemplate" not in patch.status, "the template is not at fault"
+    assert "retrying" in patch.status["message"]
+
+
+async def test_green_start_failures_stop_after_three(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vastai_operator.handlers import instance
+
+    client = _Client({1111: _state(1111), 2222: _stuck(2222)})
+    patch = _Patch()
+    await instance._maybe_rollover(
+        spec=BG_SPEC, status=_in_flight() | {"replacementFailedOffers": [53, 54]},
+        patch=patch, state=_state(1111), client=client, namespace="default", logger=logger,
+    )
+    assert patch.status["blueGreenFailedTemplate"] == "t@2"
+    assert patch.status["replacementFailedOffers"] == []
+
+
+async def test_next_green_avoids_failed_offers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vastai_operator.handlers import instance
+
+    seen: dict[str, Any] = {}
+
+    async def _launch(spec: Any, ns: str, **kw: Any) -> LaunchResult:
+        seen.update(kw)
+        return _result()
+
+    monkeypatch.setattr(instance, "launch_instance", _launch)
+    await instance._start_replacement(
+        BG_SPEC, {"instanceId": 1111, "offerId": 50, "replacementFailedOffers": [55]},
+        _Patch(), "default",
+        instance.Replacement("BlueGreen", True, "Blue-green update"),
+    )
+    assert {50, 55} <= seen["exclude_offers"]
+
+
+# ---------- maxSurge (group children) ----------
+
+
+async def _drift_tick(monkeypatch: pytest.MonkeyPatch, siblings: list[dict[str, Any]],
+                      launches: list[int], name: str = "grp-1") -> _Patch:
+    from vastai_operator import surge
+    from vastai_operator.handlers import instance
+
+    client = _Client({1111: _state(1111)})
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
+    monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
+    monkeypatch.setattr(surge, "_list_siblings", lambda ns, g: siblings)
+
+    async def _launch(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
+        launches.append(1)
+        return _result()
+
+    monkeypatch.setattr(instance, "launch_instance", _launch)
+    patch = _Patch()
+    await instance.sync_status(
+        spec={**BG_SPEC, "surge": {"group": "grp", "maxSurge": 1}},
+        status={"instanceId": 1111, "resolvedTemplate": "t@1"},
+        patch=patch, namespace="default", logger=logger, name=name,
+    )
+    return patch
+
+
+async def test_drift_waits_for_a_surge_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vastai_operator import surge
+
+    surge.reset()
+    launches: list[int] = []
+    rolling = {"metadata": {"name": "grp-0"}, "status": {"rolloverInstanceId": 77}}
+    patch = await _drift_tick(monkeypatch, [rolling], launches)
+    assert launches == []
+    assert "rolloverInstanceId" not in patch.status
+    assert "surge slot" in patch.status["replacementWait"]
+
+
+async def test_drift_takes_a_free_surge_slot_then_blocks_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vastai_operator import surge
+
+    surge.reset()
+    launches: list[int] = []
+    patch = await _drift_tick(monkeypatch, [], launches, name="grp-0")
+    assert launches == [1] and patch.status["rolloverInstanceId"] == 2222
+    # grp-0's status is not written yet; the in-process claim holds the slot.
+    patch = await _drift_tick(monkeypatch, [], launches, name="grp-1")
+    assert launches == [1]
+    assert "surge slot" in patch.status["replacementWait"]
+
+
+async def test_failed_replacement_launch_returns_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vastai_operator import surge
+    from vastai_operator.handlers import instance
+    from vastai_operator.launcher import LaunchError
+
+    surge.reset()
+    client = _Client({1111: _state(1111)})
+    monkeypatch.setattr(instance, "_client_for", lambda spec, ns: client)
+    monkeypatch.setattr(instance, "_check_template_drift", lambda s, st, ns: True)
+    monkeypatch.setattr(instance, "_live_template_marker", lambda s, ns: "t@2")
+    monkeypatch.setattr(surge, "_list_siblings", lambda ns, g: [])
+
+    async def _fail(spec: Any, ns: str, **_kw: Any) -> LaunchResult:
+        raise LaunchError("no offers")
+
+    monkeypatch.setattr(instance, "launch_instance", _fail)
+    patch = _Patch()
+    # A failed green launch must not stop the tick: blue keeps being mirrored.
+    await instance.sync_status(
+        spec={**BG_SPEC, "surge": {"group": "grp", "maxSurge": 1}},
+        status={"instanceId": 1111, "resolvedTemplate": "t@1"},
+        patch=patch, namespace="default", logger=logger, name="grp-0",
+    )
+    assert "launch failed" in patch.status["replacementWait"]
+    assert patch.status["phase"] == "Running"
+    assert "rolloverInstanceId" not in patch.status
+    assert surge.acquire({"surge": {"group": "grp", "maxSurge": 1}}, "default", "grp-1",
+                         list_siblings=lambda *_: [])[0]
+
+
+async def test_first_launch_keeps_its_own_pin_and_skips_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: on_create without the child's name excluded its own pinned
+    offer and host, so no offer was left (kind e2e caught it)."""
+    from vastai_operator import surge
+    from vastai_operator.handlers import instance
+
+    siblings = [
+        {"metadata": {"name": "grp-0"}, "spec": {"orderRef": {"offerId": 5}},
+         "status": {"hostId": 7}},
+        {"metadata": {"name": "grp-1"}, "spec": {"orderRef": {"offerId": 6}},
+         "status": {"hostId": 8}},
+    ]
+    monkeypatch.setattr(surge, "_list_siblings", lambda ns, g: siblings)
+    seen: dict[str, Any] = {}
+
+    async def _launch(spec: Any, ns: str, **kw: Any) -> LaunchResult:
+        seen.update(kw)
+        return _result()
+
+    monkeypatch.setattr(instance, "launch_instance", _launch)
+    await instance.on_create(
+        spec={**BG_SPEC, "orderRef": {"name": "o", "offerId": 5},
+              "surge": {"group": "grp", "maxSurge": 1, "spreadBy": ["hostId"]}},
+        patch=_Patch(), namespace="default", logger=logger, name="grp-0",
+    )
+    assert seen["exclude_offers"] == {6}
+    assert seen["exclude_hosts"] == {("hostId", 8)}

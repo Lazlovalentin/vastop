@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, cast
 
 import kopf
 from kubernetes import client as k8s_client
 
 from ..config import CONFIG
+from ..placement import Placement, spread_key
+from ..surge import RENTED_FIELDS
 
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
@@ -51,12 +54,14 @@ def _child_body(
     spec: dict[str, Any],
     order_name: str,
     offer_id: int,
+    surge_spec: dict[str, Any],
 ) -> dict[str, Any]:
     # instanceTemplate carries arbitrary VastInstance spec fields; the refs and
     # the pinned offer are injected here and win over anything in the template.
     child_spec: dict[str, Any] = dict(spec.get("instanceTemplate") or {})
     child_spec["templateRef"] = spec["templateRef"]
     child_spec["orderRef"] = {"name": order_name, "offerId": int(offer_id)}
+    child_spec["surge"] = surge_spec
     if spec.get("apiKeySecretRef"):
         child_spec["apiKeySecretRef"] = spec["apiKeySecretRef"]
     return {
@@ -92,26 +97,73 @@ def _list_children(namespace: str, group: str) -> dict[str, dict[str, Any]]:
     return {item["metadata"]["name"]: item for item in resp.get("items", [])}
 
 
+def _child_offers(child: dict[str, Any]) -> set[int]:
+    """Every offer a child holds: its pin, what it rents, and a replacement's."""
+    status = child.get("status") or {}
+    held = {_child_offer(child), status.get("offerId"), status.get("rolloverOfferId")}
+    return {int(o) for o in held if o is not None}
+
+
 def _child_offer(child: dict[str, Any]) -> int | None:
     raw = ((child.get("spec") or {}).get("orderRef") or {}).get("offerId")
     return int(raw) if raw is not None else None
 
 
-def _order_pool(namespace: str, order_name: str) -> list[int] | None:
-    """Offer ids the Order currently advertises (cheapest-first), or None if the
-    Order can't be read yet."""
+@dataclass(frozen=True)
+class Pool:
+    """The Order's advertised offers, best-first, and its spread rule."""
+
+    offers: list[dict[str, Any]]
+    spread_by: tuple[str, ...]
+
+    @property
+    def ids(self) -> list[int]:
+        return [int(o["id"]) for o in self.offers]
+
+    def entry(self, offer_id: int | None) -> dict[str, Any] | None:
+        return next((o for o in self.offers if int(o["id"]) == offer_id), None)
+
+
+def _order_pool(namespace: str, order_name: str) -> Pool | None:
+    """Offers the Order currently advertises, or None if it can't be read yet."""
     try:
-        order = _custom().get_namespaced_custom_object(
-            group=GROUP,
-            version=VERSION,
-            namespace=namespace,
-            plural="vastorders",
-            name=order_name,
+        order = cast(
+            dict[str, Any],
+            _custom().get_namespaced_custom_object(
+                group=GROUP,
+                version=VERSION,
+                namespace=namespace,
+                plural="vastorders",
+                name=order_name,
+            ),
         )
     except k8s_client.ApiException:
         return None
     offers = (order.get("status") or {}).get("matchingOffers") or []
-    return [int(o["id"]) for o in offers if o.get("id") is not None]
+    try:
+        spread = Placement.from_spec(order.get("spec") or {}).spread_by
+    except ValueError:
+        spread = ()  # the Order controller reports the bad placement itself
+    return Pool([o for o in offers if o.get("id") is not None], spread)
+
+
+def _child_spread_keys(child: dict[str, Any], pool: Pool) -> set[tuple[Any, ...]]:
+    """Machines/hosts a child occupies: what it rents now (status, also the
+    replacement during a rollover), else the offer it is pinned to."""
+    if not pool.spread_by:
+        return set()
+    status = child.get("status") or {}
+    keys: set[tuple[Any, ...]] = {
+        (field, status[key])
+        for field in pool.spread_by
+        for key in RENTED_FIELDS.get(field, ())
+        if status.get(key) is not None
+    }
+    if not keys:
+        entry = pool.entry(_child_offer(child))
+        if entry:
+            keys.update(spread_key(entry, pool.spread_by))
+    return keys
 
 
 @kopf.on.create(GROUP, VERSION, PLURAL)
@@ -137,8 +189,8 @@ async def reconcile(
         patch.status["message"] = "spec.orderRef.name is required"
         return
 
-    pool_ids = _order_pool(namespace, order_name)
-    if pool_ids is None:
+    pool = _order_pool(namespace, order_name)
+    if pool is None:
         patch.status["phase"] = "Degraded"
         patch.status["message"] = f"VastOrder {order_name} not readable yet"
         return
@@ -152,9 +204,18 @@ async def reconcile(
             _delete_child(namespace, cname, logger)
             children.pop(cname, None)
 
-    # 2. Free pool = advertised offers not already pinned by a surviving child.
-    pinned = {o for c in children.values() if (o := _child_offer(c)) is not None}
-    free = [oid for oid in pool_ids if oid not in pinned]
+    # Children created before maxSurge/spreadBy existed or changed get the
+    # current surge settings; the VastInstance reads them on each launch.
+    surge_spec = _surge_spec(name, spec, pool)
+    for cname, existing in children.items():
+        if (existing.get("spec") or {}).get("surge") != surge_spec:
+            _patch_child_spec(namespace, cname, {"surge": surge_spec}, logger)
+
+    # 2. Free pool = advertised offers not pinned by a surviving child and,
+    #    with spreadBy, not on a machine/host a surviving child occupies.
+    pool_ids = pool.ids
+    pinned = {o for c in children.values() for o in _child_offers(c)}
+    free = _Free(pool, pinned, children)
 
     # 3. Scale up (create missing) + heal (reassign not-yet-launched children
     #    whose pinned offer left the pool).
@@ -165,21 +226,83 @@ async def reconcile(
         if child is None:
             if not free:
                 continue  # not enough distinct offers -> Degraded below
-            _create_child(namespace, name, uid, cname, spec, order_name, free.pop(0), logger)
+            _create_child(
+                namespace, name, uid, cname, spec, order_name, free.take(), surge_spec, logger
+            )
             created += 1
             continue
         launched = bool((child.get("status") or {}).get("instanceId"))
         offer = _child_offer(child)
         if not launched and (offer is None or offer not in pool_ids) and free:
-            _patch_child_offer(namespace, cname, free.pop(0), logger)
+            _patch_child_offer(namespace, cname, free.take(), logger)
 
-    _write_status(patch, desired, len(pool_ids), children, created)
+    _write_status(patch, desired, free.placeable, children, created)
+
+
+def _surge_spec(group: str, spec: dict[str, Any], pool: Pool) -> dict[str, Any]:
+    return {
+        "group": group,
+        "maxSurge": max(1, int(spec.get("maxSurge", 1))),
+        "spreadBy": list(pool.spread_by),
+    }
+
+
+class _Free:
+    """Offers still assignable, best-first, honouring spreadBy as they go."""
+
+    def __init__(self, pool: Pool, pinned: set[int], children: dict[str, dict[str, Any]]) -> None:
+        self._pool = pool
+        self._used: set[tuple[Any, ...]] = set()
+        for child in children.values():
+            self._used |= _child_spread_keys(child, pool)
+        self._ids = [oid for oid in pool.ids if oid not in pinned]
+        # Replicas this pool can hold: launched children (their offers have
+        # usually left the search) plus distinct free offers under spreadBy.
+        launched = [c for c in children.values() if (c.get("status") or {}).get("instanceId")]
+        self.placeable = len(launched) + _count_spread(
+            Pool([e for e in pool.offers if self._fits_entry(e)], pool.spread_by),
+            exclude=pinned,
+        )
+
+    def __bool__(self) -> bool:
+        return any(self._fits(oid) for oid in self._ids)
+
+    def _fits(self, offer_id: int) -> bool:
+        return self._fits_entry(self._pool.entry(offer_id) or {})
+
+    def _fits_entry(self, entry: dict[str, Any]) -> bool:
+        return not set(spread_key(entry, self._pool.spread_by)) & self._used
+
+    def take(self) -> int:
+        """The best free offer; it and its machine/host are used from now on."""
+        for oid in self._ids:
+            if self._fits(oid):
+                self._ids.remove(oid)
+                entry = self._pool.entry(oid) or {}
+                self._used |= set(spread_key(entry, self._pool.spread_by))
+                return oid
+        raise IndexError("no free offer")
+
+
+def _count_spread(pool: Pool, exclude: set[int] | frozenset[int] = frozenset()) -> int:
+    offers = [e for e in pool.offers if int(e["id"]) not in exclude]
+    if not pool.spread_by:
+        return len(offers)
+    used: set[tuple[Any, ...]] = set()
+    count = 0
+    for entry in offers:
+        keys = set(spread_key(entry, pool.spread_by))
+        if keys & used:
+            continue
+        used |= keys
+        count += 1
+    return count
 
 
 def _write_status(
     patch: kopf.Patch,
     desired: int,
-    pool_size: int,
+    placeable: int,
     children: dict[str, dict[str, Any]],
     created: int,
 ) -> None:
@@ -203,10 +326,10 @@ def _write_status(
     if ready >= desired:
         patch.status["phase"] = "Ready"
         patch.status["message"] = f"{ready}/{desired} replicas running"
-    elif pool_size < desired:
+    elif placeable < desired:
         patch.status["phase"] = "Degraded"
         patch.status["message"] = (
-            f"only {pool_size} distinct offers for {desired} replicas"
+            f"only {placeable} placeable offers for {desired} replicas"
         )
     else:
         patch.status["phase"] = "Scaling"
@@ -223,9 +346,10 @@ def _create_child(
     spec: dict[str, Any],
     order_name: str,
     offer_id: int,
+    surge_spec: dict[str, Any],
     logger: logging.Logger,
 ) -> None:
-    body = _child_body(group, uid, child, namespace, spec, order_name, offer_id)
+    body = _child_body(group, uid, child, namespace, spec, order_name, offer_id, surge_spec)
     try:
         _custom().create_namespaced_custom_object(
             group=GROUP,
@@ -244,6 +368,13 @@ def _create_child(
 def _patch_child_offer(
     namespace: str, child: str, offer_id: int, logger: logging.Logger
 ) -> None:
+    _patch_child_spec(namespace, child, {"orderRef": {"offerId": int(offer_id)}}, logger)
+    logger.info("Reassigned child %s to offer %s", child, offer_id)
+
+
+def _patch_child_spec(
+    namespace: str, child: str, spec_patch: dict[str, Any], logger: logging.Logger
+) -> None:
     try:
         _custom().patch_namespaced_custom_object(
             group=GROUP,
@@ -251,11 +382,10 @@ def _patch_child_offer(
             namespace=namespace,
             plural=CHILD_PLURAL,
             name=child,
-            body={"spec": {"orderRef": {"offerId": int(offer_id)}}},
+            body={"spec": spec_patch},
         )
-        logger.info("Reassigned child %s to offer %s", child, offer_id)
     except k8s_client.ApiException as exc:
-        logger.warning("Reassign child %s failed: %s", child, exc)
+        logger.warning("Patch child %s failed: %s", child, exc)
 
 
 def _delete_child(namespace: str, child: str, logger: logging.Logger) -> None:

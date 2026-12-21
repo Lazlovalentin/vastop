@@ -76,6 +76,60 @@ spec:
                       description: Acceptable ISO country codes (any of), e.g. [US, DE].
                       items:
                         type: string
+                placement:
+                  type: object
+                  description: |
+                    Where offers may come from, applied to the search results.
+                    Hard limits (allowed countries/subdivisions, unknown location,
+                    budget) drop an offer; preferences only rank it. location.countries
+                    (or the region's countries) stays the server-side filter.
+                  properties:
+                    region:
+                      type: string
+                      enum: [us-east, us-central, us-west, us, ca-east, ca-west, eu]
+                      description: |
+                        Named region preset (countries + US/CA states or provinces).
+                        allowedCountries / allowedSubdivisions override the preset.
+                    allowedCountries:
+                      type: array
+                      items:
+                        type: string
+                        pattern: "^[A-Za-z]{2}$"
+                      description: ISO country codes; defaults to the region's, else location.countries.
+                    allowedSubdivisions:
+                      type: array
+                      items:
+                        type: string
+                      description: US state / CA province codes (e.g. NJ, QC). Other countries have none.
+                    preferredSubdivisions:
+                      type: array
+                      items:
+                        type: string
+                      description: Ranked first; price breaks ties. Never overrides the budget.
+                    unknownLocation:
+                      type: string
+                      enum: [allow, reject]
+                      default: allow
+                      description: Offers whose geolocation is missing or unparseable. Never guessed.
+                    spreadBy:
+                      type: array
+                      items:
+                        type: string
+                        enum: [machineId, hostId]
+                      description: VastInstanceGroup replicas never share these.
+                    fallbackRegions:
+                      type: array
+                      items:
+                        type: string
+                        enum: [us-east, us-central, us-west, us, ca-east, ca-west, eu]
+                      description: |
+                        Tried in order only when the primary region has no acceptable
+                        offer. Budget and unknownLocation still apply; status.regionInUse
+                        and status.fellBackToRegion make the move visible.
+                    maxHourlyCostUSD:
+                      type: number
+                      minimum: 0
+                      description: Hard ceiling per offer (USD/hour), on top of price.maxPerHour.
                 price:
                   type: object
                   properties:
@@ -179,8 +233,13 @@ spec:
                   format: date-time
                 cheapestOfferId:
                   type: integer
+                  description: |
+                    The best-ranked offer, the one an instance takes. With
+                    placement.preferredSubdivisions it can cost more than another
+                    matching offer; without placement it is the cheapest.
                 cheapestPricePerHour:
                   type: number
+                  description: Price of cheapestOfferId.
                 matchCount:
                   type: integer
                 rentalTypeInUse:
@@ -189,6 +248,20 @@ spec:
                   description: Market the published offers came from (after any fallback).
                 fellBackToOnDemand:
                   type: boolean
+                region:
+                  type: string
+                  nullable: true
+                regionInUse:
+                  type: string
+                  nullable: true
+                  description: Region the published offers came from (after any fallback).
+                fellBackToRegion:
+                  type: boolean
+                rejectedOffers:
+                  type: object
+                  additionalProperties:
+                    type: integer
+                  description: Offers dropped by placement, counted per reason.
                 effectiveBidPerHour:
                   type: number
                   nullable: true
@@ -222,6 +295,20 @@ spec:
                         type: number
                       geolocation:
                         type: string
+                      country:
+                        type: string
+                        nullable: true
+                      subdivision:
+                        type: string
+                        nullable: true
+                      preferred:
+                        type: boolean
+                      machineId:
+                        type: integer
+                        nullable: true
+                      hostId:
+                        type: integer
+                        nullable: true
       subresources:
         status: {}
       additionalPrinterColumns:

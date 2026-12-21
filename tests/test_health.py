@@ -441,7 +441,7 @@ async def test_recreate_destroys_old_instance_first(
         async def destroy_instance(self, instance_id: int) -> None:
             destroyed.append(instance_id)
 
-    async def _fake_launch(spec: dict[str, Any], ns: str) -> LaunchResult:
+    async def _fake_launch(spec: dict[str, Any], ns: str, **_kw: Any) -> LaunchResult:
         return LaunchResult(
             instance_id=999,
             offer_id=11,
