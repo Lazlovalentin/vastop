@@ -5,7 +5,7 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
-## Unreleased
+## 0.9.0
 
 ### Added
 
@@ -14,6 +14,11 @@ Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade
   makes, checks and removes them; the operator never sees the Cloudflare token.
   This adds the CRD `vasttunnels`, the field `spec.route` of VastEnrollment and
   four alerts. Rentals launched before get no tunnel. Apply the CRDs first.
+
+### Fixed
+
+- The release workflow retries the push of the chart to GHCR and fails when no
+  attempt succeeds. Before, a missing chart went unnoticed.
 
 ## 0.8.0
 
