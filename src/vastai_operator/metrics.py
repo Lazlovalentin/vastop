@@ -62,6 +62,9 @@ class InstanceLister:
             enrollment.PLURAL,
         )
 
+    def tunnels(self) -> Iterator[dict[str, Any]]:
+        yield from self._pages(self._client().list_cluster_custom_object, "vasttunnels")
+
     @staticmethod
     def _pages(call: Callable[..., Any], *where: str) -> Iterator[dict[str, Any]]:
         token = ""
@@ -167,11 +170,12 @@ def serve(
     *,
     is_leader: Callable[[], bool] = lambda: True,
     list_instances: ListInstances | None = None,
+    collector: Collector | None = None,
 ) -> WSGIServer:
-    """Serve /metrics from a daemon thread."""
+    """Serve /metrics from a daemon thread, by default those of the operator."""
     registry = CollectorRegistry()
     lister = InstanceLister()
-    registry.register(InstanceCollector(
+    registry.register(collector or InstanceCollector(
         list_instances or lister, is_leader, lister.enrollments if enrollment.enabled() else tuple
     ))
     server, _ = start_http_server(port, registry=registry)

@@ -98,6 +98,9 @@ metrics:
     operatorDownFor: 5m
     # Workers renew after two thirds of 24 hours, so 8 hours are left then.
     certificateExpiresWithinSeconds: 14400
+    # With cloudflare.enabled: how long a route may take to appear or to go away.
+    tunnelPendingSeconds: 600
+    tunnelCleanupSeconds: 1800
     # Default: the runbooks in the GitHub repository.
     runbookBaseUrl: ""
 
@@ -123,6 +126,30 @@ enrollment:
     annotations: {}
   resources:
     requests: {cpu: 20m, memory: 96Mi, ephemeral-storage: 16Mi}
+    limits: {memory: 256Mi}
+
+# A Cloudflare Tunnel and a DNS name of its own for every rental of the roles
+# below. A separate Deployment with its own ServiceAccount does it; only that one
+# has the API token. Needs enrollment, also `enrollment: true` on each role.
+cloudflare:
+  enabled: false
+  accountId: ""
+  zoneId: ""
+  # Names are <worker>-<uuid>.<zone>. The universal certificate of Cloudflare
+  # covers one level below the domain, so use the domain itself unless you have a
+  # certificate for *.<subdomain>.
+  zone: ""
+  # Per templateRef.name: the port the agent listens on, on 127.0.0.1.
+  roles: {}                     # {media-5090: {port: 8000}}
+  # Secret in the release namespace. The token needs Cloudflare Tunnel Edit on
+  # the account and DNS Edit on this one zone. The operator must not be able to
+  # read it, so rbac.secretNamespaces must not contain the release namespace.
+  existingSecret: ""
+  key: CLOUDFLARE_API_TOKEN
+  replicas: 1                   # one is active, others stand by
+  extraEnv: []
+  resources:
+    requests: {cpu: 20m, memory: 128Mi, ephemeral-storage: 16Mi}
     limits: {memory: 256Mi}
 
 serviceAccount:

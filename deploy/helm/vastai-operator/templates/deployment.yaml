@@ -59,6 +59,10 @@ spec:
             - name: VAST_ENROLLMENT_TTL
               value: {{ .Values.enrollment.tokenTtlSeconds | int | quote }}
             {{- end }}
+            {{- if .Values.cloudflare.enabled }}
+            - name: VAST_CLOUDFLARE
+              value: {{ include "vastai-operator.cloudflare" . | quote }}
+            {{- end }}
             {{- if .Values.config.searchTimeoutSeconds }}
             - name: VAST_SEARCH_TIMEOUT
               value: {{ .Values.config.searchTimeoutSeconds | quote }}

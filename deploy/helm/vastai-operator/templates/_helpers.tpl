@@ -37,6 +37,12 @@ app.kubernetes.io/name: vastai-operator
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* What the operator and the tunnel process both know about public routes. */}}
+{{- define "vastai-operator.cloudflare" -}}
+{{- $c := .Values.cloudflare -}}
+{{- dict "accountId" $c.accountId "zoneId" $c.zoneId "zone" $c.zone "roles" $c.roles | toJson -}}
+{{- end -}}
+
 {{/* ServiceAccount name. */}}
 {{- define "vastai-operator.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}

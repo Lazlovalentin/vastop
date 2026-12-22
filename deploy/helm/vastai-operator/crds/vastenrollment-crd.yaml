@@ -33,6 +33,8 @@ spec:
               x-kubernetes-validations:
                 - rule: "!has(oldSelf.rentalId) || has(self.rentalId)"
                   message: rentalId cannot be removed
+                - rule: "has(oldSelf.route) == has(self.route)"
+                  message: route cannot be added or removed
                 - rule: "!has(oldSelf.revokedAt) || has(self.revokedAt)"
                   message: a revoked identity stays revoked
               properties:
@@ -89,6 +91,22 @@ spec:
                   x-kubernetes-validations:
                     - rule: self == oldSelf
                       message: expiresAt is immutable
+                route:
+                  type: object
+                  description: |
+                    Public name of the rental, made before the launch. The id is
+                    random and belongs to this launch only.
+                  required: [id, hostname]
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: route is immutable
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    hostname:
+                      type: string
+                      maxLength: 253
                 rentalId:
                   type: integer
                   minimum: 1

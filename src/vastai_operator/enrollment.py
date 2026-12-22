@@ -25,6 +25,7 @@ import kopf
 from kubernetes import client as k8s_client
 
 from . import leadership
+from .cloudflare.naming import launch_env, new_route
 from .config import CONFIG
 from .labels import operation_id, owner_uid
 from .leadership import NotLeaderError, NotSentError
@@ -79,20 +80,18 @@ def collection() -> dict[str, Any]:
     }
 
 
-async def _call(what: str, fn: Callable[[], Any]) -> Any:
+async def call(what: str, fn: Callable[[], Any]) -> Any:
     try:
         return await asyncio.to_thread(fn)
     except NotLeaderError:
         raise
     except k8s_client.ApiException as exc:
-        raise EnrollmentError(f"cannot {what} VastEnrollment: {exc.status}", delay=30) from exc
+        raise EnrollmentError(f"cannot {what}: {exc.status}", delay=30) from exc
     except Exception as exc:
-        raise EnrollmentError(
-            f"cannot {what} VastEnrollment: {type(exc).__name__}", delay=30
-        ) from exc
+        raise EnrollmentError(f"cannot {what}: {type(exc).__name__}", delay=30) from exc
 
 
-async def _write(what: str, fn: Callable[[], Any]) -> Any:
+async def write(what: str, fn: Callable[[], Any]) -> Any:
     """Like a Vast.ai write: only the active operator may change an identity."""
 
     def _guarded() -> Any:
@@ -102,13 +101,14 @@ async def _write(what: str, fn: Callable[[], Any]) -> Any:
             raise NotSentError(str(exc)) from exc
         return fn()
 
-    return await _call(what, _guarded)
+    return await call(what, _guarded)
 
 
 def _record(
     ref: Ref, launch_id: str, generation: int, template: TemplateSpec, token: str
 ) -> dict[str, Any]:
     binding = template.binding or {}
+    route = new_route(binding["name"], ref.name)
     expires = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=CONFIG.enrollment_ttl_seconds)
     return {
         "apiVersion": f"{CONFIG.api_group}/{CONFIG.api_version}",
@@ -122,6 +122,7 @@ def _record(
             "templateHash": binding["hashId"],
             "tokenDigest": token_digest(token),
             "expiresAt": expires.isoformat(),
+            **({"route": route} if route else {}),
         },
     }
 
@@ -132,16 +133,18 @@ async def register(
     """Store the record of a launch; returns the env for that one rental."""
     token = secrets.token_hex(32)
     body = _record(ref, launch_id, generation, template, token)
-    await _write(
-        "create", lambda: _custom().create_namespaced_custom_object(**collection(), body=body)
-    )
-    return {URL_ENV: CONFIG.enrollment_url, TOKEN_ENV: token}
+    await write("create VastEnrollment", lambda: _custom().create_namespaced_custom_object(
+        **collection(), body=body
+    ))
+    return {
+        URL_ENV: CONFIG.enrollment_url, TOKEN_ENV: token, **launch_env(body["spec"].get("route")),
+    }
 
 
 async def preflight(ref: Ref, template: TemplateSpec) -> None:
     """Before a rental is destroyed to replace it: could a record be stored?"""
     body = _record(ref, secrets.token_hex(6), 1, template, secrets.token_hex(32))
-    await _write("create", lambda: _custom().create_namespaced_custom_object(
+    await write("create VastEnrollment", lambda: _custom().create_namespaced_custom_object(
         **collection(), body=body, dry_run="All"
     ))
 
@@ -163,11 +166,11 @@ async def _delete(name: str) -> None:
             if exc.status != 404:
                 raise
 
-    await _write("delete", _send)
+    await write("delete VastEnrollment", _send)
 
 
-async def _records(uid: str) -> list[dict[str, Any]]:
-    listing = await _call("list", lambda: _custom().list_namespaced_custom_object(
+async def records(uid: str) -> list[dict[str, Any]]:
+    listing = await call("list VastEnrollments", lambda: _custom().list_namespaced_custom_object(
         **collection(), label_selector=f"{OWNER_LABEL}={uid}"
     ))
     return list(listing["items"])
@@ -180,7 +183,7 @@ async def _patch_spec(record: Mapping[str, Any], fields: dict[str, Any]) -> None
         "metadata": {"uid": meta["uid"], "resourceVersion": meta["resourceVersion"]},
         "spec": fields,
     }
-    await _write("update", lambda: _custom().patch_namespaced_custom_object(
+    await write("update VastEnrollment", lambda: _custom().patch_namespaced_custom_object(
         **collection(), name=meta["name"], body=body
     ))
 
@@ -201,7 +204,7 @@ async def revoke_rental(uid: str, rental_id: int) -> None:
     host could keep its certificate and renew it."""
     if not enabled():
         return
-    for record in await _records(uid):
+    for record in await records(uid):
         spec = record["spec"]
         if spec.get("rentalId") == rental_id and not spec.get("revokedAt"):
             await _revoke(record, "the rental is being destroyed")
@@ -212,7 +215,7 @@ async def remove_all(uid: str) -> None:
     also not one that stays on Vast.ai because of ObserveOnly."""
     if not enabled():
         return
-    for record in await _records(uid):
+    for record in await records(uid):
         await _delete(record["metadata"]["name"])
 
 
@@ -229,7 +232,7 @@ async def reconcile(
     }
     unbound = {}
     bound = set()
-    for record in await _records(ref.uid):
+    for record in await records(ref.uid):
         name, spec = record["metadata"]["name"], record["spec"]
         rental = spec.get("rentalId")
         if spec.get("revokedAt"):

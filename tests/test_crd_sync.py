@@ -28,7 +28,8 @@ def test_helm_crds_match_raw_crds() -> None:
 def test_every_crd_kind_is_served_by_a_handler_module() -> None:
     plurals = {name.split(".", 1)[0] for name in crd_drift.load_dir(crd_drift.RAW_DIR)}
     sources = "".join(
-        p.read_text() for p in (ROOT / "src" / "vastai_operator" / "handlers").glob("*.py")
+        p.read_text() for folder in ("handlers", "cloudflare")
+        for p in (ROOT / "src" / "vastai_operator" / folder).glob("*.py")
     )
     plurals -= {"vastenrollments"}  # no handler: enrollment.py and the service use it
     missing = [p for p in plurals if f'"{p}"' not in sources]

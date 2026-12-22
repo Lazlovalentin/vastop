@@ -391,6 +391,18 @@ required before changing behavior:
     approval policy live in the GitOps repo, `infrastructure/base/gpu-pki`;
     `tests/pki.py` repeats that policy, so change both.
 
+5q. **`cloudflare/`** — a Cloudflare Tunnel and DNS name per rental (opt-in:
+    `VAST_CLOUDFLARE`, needs enrollment). `naming.new_route` makes the random
+    route, and `enrollment.register` stores it in the VastEnrollment before the
+    rental. `routes.reconcile` runs in the operator after `enrollment.reconcile`:
+    one `VastTunnel` per confirmed record, none for others. `controller.py` and
+    `tunnels.py` are a process of their own (`python -m
+    vastai_operator.cloudflare`, own ServiceAccount, Lease and finalizer), the
+    only one with the Cloudflare token. It must not import `handlers`. It checks
+    every VastTunnel against its VastEnrollment before it calls Cloudflare.
+    `api.py` returns only whitelisted fields, because a create answers with the
+    tunnel secret. The chart installs it; there are no raw manifests for it.
+
 5h. **`placement.py`** — kopf-free region/country/subdivision rules for
     `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`
     returns accepted (best-first), rejection counts and the region used.
@@ -538,6 +550,10 @@ and is set directly by the handler.
   account env; `test_real_vast_versions.py` is the paid real Vast.ai check,
   `test_real_vast_gpu_pool.py` the one for a group with certificates. Both skip on an
   account with env vars unless `VASTOP_REAL_ACCOUNT_ENV=1`: test hosts get them too.
+- `tests/fakecloudflare.py` is the Cloudflare API for `tests/test_cloudflare.py`
+  and `tests/e2e_kind/test_c01_tunnels.py`; its error codes were compared with the
+  real API. `tests/test_real_cloudflare.py` runs the controller against
+  the real one and needs a token, see its head.
 - `tests/e2e_kind/test_p02_enrollment.py` issues, renews and revokes worker
   certificates with a real cert-manager. It is skipped unless the cluster has the
   `gpu-worker` issuer and its CertificateRequestPolicy.
@@ -563,6 +579,11 @@ and is set directly by the handler.
   new for every launch and must stay out of `launchRevision`. The enrollment
   token must not reach a log, a status or an Event; `create_instance` removes it
   from error texts.
+- **A create at Cloudflare is never just repeated.** `createRequestedAt` is stored
+  before the call; without an answer the tunnel is looked up by name and the next
+  create waits `SETTLE_SECONDS`. Cleanup waits the same time.
+- **Never delete a Cloudflare resource because it looks unused.** Orphans are only
+  reported: another cluster may use the same account.
 - **`EnrollmentError` is a `kopf.TemporaryError`, not a `VastAPIError`.** It is
   raised before anything was sent to Vast.ai; do not catch it as a refused offer.
 - **Do not run two test suites at once**: they exhaust the local ports

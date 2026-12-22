@@ -64,6 +64,7 @@ kubectl apply -f deploy/crds/
 | `metrics.prometheusRule.enabled` / `.labels` | `false` / `{}` | Alert rules for Alertmanager. |
 | `metrics.prometheusRule.severity` | `{}` | Severity per alert name. |
 | `enrollment.enabled` | `false` | Client certificates for workers, see below. |
+| `cloudflare.enabled` | `false` | A public name for every rental, see below. |
 | `createNamespace` | `false` | Prefer `--create-namespace`. |
 
 ## Template versions
@@ -128,6 +129,60 @@ has passed. Any 4xx is final. The rental finds `VASTOP_LAUNCH_ID`,
 To revoke an identity by hand, set `spec.revokedAt` of its VastEnrollment to the
 current time. This stops renewals; whoever accepts worker connections has to check
 the record too, because a certificate that was issued stays valid for up to 24 h.
+
+## Public names through Cloudflare Tunnels
+
+With `cloudflare.enabled` every new rental of a listed role gets its own remotely
+managed Cloudflare Tunnel and the name `<worker>-<uuid>.<zone>`. The tunnel leads
+only to one port on the loopback interface of the rental. Tunnel and DNS record
+are removed when the rental is given up; a rental never waits for Cloudflare.
+
+```yaml
+cloudflare:
+  enabled: true
+  accountId: 0123456789abcdef0123456789abcdef
+  zoneId: 0123456789abcdef0123456789abcdef
+  zone: example.com
+  existingSecret: cloudflare-token # key CLOUDFLARE_API_TOKEN, release namespace
+  roles:
+    media-5090: {port: 8000}
+```
+
+It needs `enrollment.enabled`, and `enrollment: true` on the role. Give the API
+token only Cloudflare Tunnel Edit on the account and DNS Edit on this zone. The
+universal certificate covers one level below the domain, so a `zone` such as
+`gpu.example.com` needs a certificate for `*.gpu.example.com`.
+
+The operator creates a VastTunnel per rental, in the namespace of the
+VastInstance and named after the launch. A VastTunnel made or changed by hand has
+no effect, because the controller compares it with the VastEnrollment.
+
+```bash
+kubectl get vasttunnels -A
+```
+
+`Provisioned` means that tunnel, ingress and DNS exist, `Connected` that
+Cloudflare also sees a connector. Neither says that the worker answers. The
+rental finds `VASTOP_ROUTE_ID` and `VASTOP_ROUTE_HOSTNAME` in its env. It does not
+get the connector token: handing that out is not part of this component yet.
+
+- Records and tunnels of others are never changed. If the name is taken, the
+  VastTunnel fails with `DnsConflict`.
+- A tunnel that somebody deleted at Cloudflare is not made again. Replace the
+  rental.
+- Before you switch the component off, give up the rentals that have a tunnel and
+  wait until `kubectl get vasttunnels -A` is empty. Only the controller removes
+  the finalizer.
+- Do not look the name up before the phase is `Connected`. A resolver that asks too
+  early remembers for up to 30 minutes that the name does not exist.
+- Deleting a tunnel does not close all connections of a running connector at once.
+  Removing the DNS record, which happens first, is what cuts the rental off.
+- The security rules of the zone also apply to these names. Bot Fight Mode answers
+  an API client with 403 and `cf-mitigated: challenge` before the request reaches
+  the tunnel. Let the callers through with a skip rule, for example by their
+  egress addresses.
+- Every tunnel costs about 3 API calls a minute. Cloudflare allows 1200 calls in
+  5 minutes per user, which is enough for about 80 rentals.
 
 ## Alerts
 

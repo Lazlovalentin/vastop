@@ -9,6 +9,9 @@ cert-manager in kind; see test_p02_enrollment.py for what the cluster needs. The
 enrollment service has no public address, so the test plays the agent with the
 token Vast.ai reports for the rental. The worker answers /healthz with the digest
 of the token it was started with: the env did reach the container.
+
+Every rental also gets a VastTunnel. Cloudflare is the fake one here; see
+tests/test_real_cloudflare.py for the real API.
 """
 
 from __future__ import annotations
@@ -22,7 +25,13 @@ from typing import Any
 
 import pytest
 
-from .harness import CHART, Cluster, wait_until
+from .harness import CHART, NAMESPACE, Cluster, wait_until
+from .test_c01_tunnels import (
+    FakeCloudflareAdmin,
+    deploy_fake_cloudflare,
+    tunnel_objects,
+    tunnel_values,
+)
 from .test_p02_enrollment import (
     DEPLOYMENT,
     PKI_NS,
@@ -70,6 +79,10 @@ def pool(
     folder = tmp_path_factory.mktemp("pki")
     values = prepare_pki(cluster, folder)
     owner = sdk.client.get("/users/current/").json()["id"]
+    deploy_fake_cloudflare(cluster)
+    values |= tunnel_values(cluster, roles={NAME: {"port": 8000}}, extraEnv=[
+        {"name": "VAST_CLOUDFLARE_API_URL",
+         "value": f"http://fakecloudflare.{NAMESPACE}.svc:8080"}])
     cluster.install_operator(
         CHART, "vastop", "e2e", api_key_secret=SECRET,
         config={"syncIntervalSeconds": 15, "healthProbeIntervalSeconds": 10,
@@ -118,6 +131,14 @@ def _agent(
     assert body[1:] == [f"v{version}", spec["tokenDigest"].removeprefix("sha256:")]
     assert spec["version"] == version
     assert spec["templateHash"] == row["template_hash_id"]
+
+    route = {"id": env["VASTOP_ROUTE_ID"], "hostname": env["VASTOP_ROUTE_HOSTNAME"]}
+    tunnel = wait_until(
+        lambda: next((t for t in tunnel_objects(cluster) if t["spec"]["rentalId"] == rental
+                      and t.get("status", {}).get("phase") == "Provisioned"), None),
+        what=f"the tunnel of rental {rental}")
+    assert tunnel["metadata"]["name"] == launch_id
+    assert tunnel["spec"]["route"] == spec["route"] == route
 
     agent = Agent(folder, base, launch_id, env["VASTOP_ENROLLMENT_TOKEN"])
     certificate = agent.enroll()
@@ -182,6 +203,11 @@ def test_real_pool(cluster: Cluster, real: dict[str, Any], pool: Path) -> None: 
             assert _record(cluster, agent.launch_id)["spec"]["revokedAt"]
             assert agent.renew()[0] == 403
         new = [_agent(cluster, real, pool, base, s, "0.0.2") for s in greens]
+    with cluster.port_forward("svc/fakecloudflare", 8080) as base:
+        cloudflare = FakeCloudflareAdmin(base)
+        wait_until(cloudflare.ready, what="fake Cloudflare port-forward")
+        wait_until(lambda: len(cloudflare()["tunnels"]) == 2, what="only the new tunnels are left")
+        assert len(cloudflare()["records"]) == 2
 
     logs = cluster.operator_logs(5000) + cluster.kubectl(
         "logs", "-n", PKI_NS, f"deploy/{DEPLOYMENT}", "--all-pods=true", "--tail=5000")
@@ -197,4 +223,5 @@ def test_real_pool(cluster: Cluster, real: dict[str, Any], pool: Path) -> None: 
         lambda: not any(_record(cluster, agent.launch_id) for agent in old + new),
         what="the records are gone",
     )
-    print("group, rentals and identities are gone")
+    wait_until(lambda: not tunnel_objects(cluster), what="the tunnels are gone")
+    print("group, rentals, identities and tunnels are gone")

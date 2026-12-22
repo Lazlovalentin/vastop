@@ -5,6 +5,16 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## Unreleased
+
+### Added
+
+- A Cloudflare Tunnel and DNS name of its own for every rental, off by default
+  (chart value `cloudflare`). A separate Deployment with its own ServiceAccount
+  makes, checks and removes them; the operator never sees the Cloudflare token.
+  This adds the CRD `vasttunnels`, the field `spec.route` of VastEnrollment and
+  four alerts. Rentals launched before get no tunnel. Apply the CRDs first.
+
 ## 0.8.0
 
 **Breaking: the operator no longer writes templates by default.** With

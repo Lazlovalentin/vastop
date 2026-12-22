@@ -77,4 +77,47 @@ spec:
             description: "Rental {{`{{ $labels.rental_id }}`}} should have renewed its client certificate by now. It cannot connect any more once the certificate has expired."
             runbook_url: {{ $runbooks }}/VastWorkerCertificateExpiring.md
         {{- end }}
+{{- if .Values.cloudflare.enabled }}
+        - alert: VastTunnelNotProvisioned
+          expr: |
+            max by (namespace, vasttunnel, vastinstance, reason) (
+              vastop_tunnel_unprovisioned_seconds
+            ) > {{ $rule.tunnelPendingSeconds | int }}
+          labels:
+            severity: {{ index $severity "VastTunnelNotProvisioned" | default "critical" }}
+          annotations:
+            summary: "VastInstance {{`{{ $labels.namespace }}/{{ $labels.vastinstance }}`}} has no public route"
+            description: "The Cloudflare Tunnel or DNS name of the rental is missing or wrong: {{`{{ $labels.reason }}`}}."
+            runbook_url: {{ $runbooks }}/VastTunnelNotProvisioned.md
+        - alert: VastTunnelCleanupIncomplete
+          expr: |
+            max by (namespace, vasttunnel, vastinstance) (
+              vastop_tunnel_cleanup_seconds
+            ) > {{ $rule.tunnelCleanupSeconds | int }}
+          labels:
+            severity: {{ index $severity "VastTunnelCleanupIncomplete" | default "warning" }}
+          annotations:
+            summary: "Tunnel {{`{{ $labels.namespace }}/{{ $labels.vasttunnel }}`}} is not cleaned up"
+            description: "Its rental is given up, but the tunnel or DNS record at Cloudflare could not be deleted yet."
+            runbook_url: {{ $runbooks }}/VastTunnelCleanupIncomplete.md
+        - alert: VastTunnelControllerDown
+          expr: absent(vastop_tunnel_leader{job="{{ .Release.Namespace }}/{{ include "vastai-operator.fullname" . | trunc 52 | trimSuffix "-" }}-cloudflare"} == 1)
+          for: {{ $rule.operatorDownFor }}
+          labels:
+            severity: {{ index $severity "VastTunnelControllerDown" | default "critical" }}
+            namespace: {{ .Release.Namespace }}
+          annotations:
+            summary: "No active tunnel controller"
+            description: "Existing tunnels keep working, but new rentals get no public route and old ones are not cleaned up."
+            runbook_url: {{ $runbooks }}/VastTunnelControllerDown.md
+        - alert: VastTunnelOrphaned
+          expr: max by (job) (vastop_tunnel_orphans) > 0
+          for: 30m
+          labels:
+            severity: {{ index $severity "VastTunnelOrphaned" | default "warning" }}
+          annotations:
+            summary: "{{`{{ $value }}`}} Cloudflare tunnels have no VastTunnel"
+            description: "They have the name of a rental's tunnel, but this cluster does not know them. Nothing deletes them automatically."
+            runbook_url: {{ $runbooks }}/VastTunnelOrphaned.md
+        {{- end }}
 {{- end }}

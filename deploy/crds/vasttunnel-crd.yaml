@@ -1,0 +1,131 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vasttunnels.vast.ai
+spec:
+  group: vast.ai
+  scope: Namespaced
+  names:
+    kind: VastTunnel
+    plural: vasttunnels
+    singular: vasttunnel
+    shortNames:
+      - vtun
+    categories:
+      - vast
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          description: |
+            The Cloudflare Tunnel and DNS name of one rental. Created and deleted
+            by the operator, named after the launch id. It has no effect unless
+            the VastEnrollment of the same name says the same.
+          properties:
+            spec:
+              type: object
+              required: [instance, rentalId, generation, role, route]
+              x-kubernetes-validations:
+                - rule: self == oldSelf
+                  message: spec is immutable
+              properties:
+                instance:
+                  type: object
+                  description: The VastInstance that launched the rental, in this namespace.
+                  required: [name, uid]
+                  properties:
+                    name:
+                      type: string
+                    uid:
+                      type: string
+                rentalId:
+                  type: integer
+                  minimum: 1
+                generation:
+                  type: integer
+                  minimum: 1
+                  description: Launch number of the VastInstance.
+                role:
+                  type: string
+                  description: Selects the port of the agent from the operator configuration.
+                route:
+                  type: object
+                  required: [id, hostname]
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    hostname:
+                      type: string
+                      maxLength: 253
+            status:
+              type: object
+              description: Written by the tunnel controller only. It never holds a token.
+              properties:
+                phase:
+                  type: string
+                  enum: [Pending, Provisioned, Connected, Failed, Revoking]
+                  description: |
+                    Provisioned: tunnel, ingress and DNS exist. Connected: Cloudflare
+                    also sees a connector. Neither says that the worker answers.
+                accountId:
+                  type: string
+                zoneId:
+                  type: string
+                tunnelId:
+                  type: string
+                dnsRecordId:
+                  type: string
+                createRequestedAt:
+                  type: string
+                  format: date-time
+                  description: A create was sent and its result is not known yet.
+                lastCheckTime:
+                  type: string
+                  format: date-time
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: ["True", "False", Unknown]
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Instance
+          type: string
+          jsonPath: .spec.instance.name
+        - name: Rental
+          type: integer
+          jsonPath: .spec.rentalId
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Hostname
+          type: string
+          jsonPath: .spec.route.hostname
+        - name: Reason
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Provisioned")].reason
+          priority: 1
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp

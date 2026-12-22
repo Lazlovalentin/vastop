@@ -10,6 +10,7 @@ from typing import Any
 import kopf
 
 from .. import enrollment, operations, releases, surge
+from ..cloudflare import routes
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
 from ..launcher import LaunchError, LaunchResult, launch_instance, was_launched
@@ -554,6 +555,7 @@ async def _reconcile_identities(
     lost = bool(current_problems(status) & {INSTANCE_TERMINATED, RENTAL_EXPIRED})
     try:
         await enrollment.reconcile(_client_for(spec, ref), ref, status, lost=lost)
+        await routes.reconcile(ref)
     except (enrollment.EnrollmentError, VastAPIError) as exc:
         logger.warning("Worker identities not up to date: %s", exc)
 

@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .cloudflare.settings import CloudflareSettings
 from .release_policy import ReleasePolicy
 
 _IN_CLUSTER_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
@@ -63,6 +64,11 @@ class OperatorConfig:
     enrollment_ttl_seconds: float = 3600.0
     enrollment_trust_domain: str = ""
     enrollment_issuer: str = "gpu-worker"
+    # Public routes of rentals; None turns them off. The operator and the tunnel
+    # process share the settings, only the latter has the token.
+    cloudflare: CloudflareSettings | None = None
+    cloudflare_api_url: str = "https://api.cloudflare.com/client/v4"
+    cloudflare_token_env: str = "CLOUDFLARE_API_TOKEN"
 
     def __post_init__(self) -> None:
         """A half configured enrollment must not start."""
@@ -73,6 +79,10 @@ class OperatorConfig:
         roles = sorted(n for n, role in self.release_policy.roles.items() if role.enrollment)
         if roles and not self.enrollment_url:
             raise ValueError(f"roles {', '.join(roles)} need enrollment, but it has no URL")
+        for name in self.cloudflare.ports if self.cloudflare else ():
+            role = self.release_policy.roles.get(name)
+            if role and not role.enrollment:
+                raise ValueError(f"role {name} has a public route, so it needs enrollment")
 
     @classmethod
     def from_env(cls) -> OperatorConfig:
@@ -95,6 +105,8 @@ class OperatorConfig:
             enrollment_ttl_seconds=float(os.getenv("VAST_ENROLLMENT_TTL", "3600")),
             enrollment_trust_domain=os.getenv("VAST_ENROLLMENT_TRUST_DOMAIN", ""),
             enrollment_issuer=os.getenv("VAST_ENROLLMENT_ISSUER", "gpu-worker"),
+            cloudflare=CloudflareSettings.from_json(os.getenv("VAST_CLOUDFLARE", "")),
+            cloudflare_api_url=os.getenv("VAST_CLOUDFLARE_API_URL", cls.cloudflare_api_url),
         )
 
 

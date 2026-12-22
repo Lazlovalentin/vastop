@@ -10,6 +10,8 @@ from typing import Any
 import pytest
 import yaml
 
+from vastai_operator.cloudflare.settings import CloudflareSettings
+
 CHART = Path(__file__).resolve().parents[1] / "deploy/helm/vastai-operator"
 
 pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
@@ -106,3 +108,79 @@ def test_operator_must_not_read_the_ca_key(scope: tuple[str, ...]) -> None:
     result = _chart(*ENROLLMENT, *scope)
     assert result.returncode != 0
     assert "read the CA key" in result.stderr
+
+
+# ---------- Cloudflare Tunnels ----------
+
+CLOUDFLARE = (
+    *ENROLLMENT, "--set", "cloudflare.enabled=true", "--set", "cloudflare.zone=example.com",
+    "--set-string", f"cloudflare.accountId={'a' * 32}",
+    "--set-string", f"cloudflare.zoneId={'b' * 32}",
+    "--set", "cloudflare.existingSecret=cf-token", "--set", "cloudflare.roles.media.port=8000",
+)
+
+
+def _rights(docs: list[dict[str, Any]], account: str) -> dict[str, list[str]]:
+    """What a ServiceAccount may do, over all its roles."""
+    rules = {(d["kind"], d["metadata"]["name"]): d["rules"] for d in docs if "rules" in d}
+    return {
+        resource: rule["verbs"]
+        for doc in docs if "roleRef" in doc and doc["subjects"][0]["name"] == account
+        for rule in rules[(doc["roleRef"]["kind"], doc["roleRef"]["name"])]
+        for resource in rule["resources"]
+    }
+
+
+def test_tunnels_are_opt_in() -> None:
+    for args in ((), (*ENROLLMENT, *SCOPED)):
+        rendered = _chart(*args).stdout.lower()
+        assert "cloudflare" not in rendered
+        assert "vasttunnel" not in rendered
+
+
+def test_only_the_tunnel_process_gets_the_cloudflare_token() -> None:
+    docs = [d for d in yaml.safe_load_all(_chart(*CLOUDFLARE, *SCOPED).stdout) if d]
+    pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"]
+            for d in docs if d["kind"] == "Deployment"}
+    assert [name for name, pod in pods.items() if "cf-token" in str(pod)] == [
+        "op-vastai-operator-cloudflare"]
+    tunnel_pod = pods["op-vastai-operator-cloudflare"]
+    assert "VAST_API_KEY" not in str(tunnel_pod)
+    settings = {
+        next(e["value"] for e in pods[name]["containers"][0]["env"]
+             if e["name"] == "VAST_CLOUDFLARE")
+        for name in ("op-vastai-operator", "op-vastai-operator-cloudflare")
+    }
+    assert len(settings) == 1
+    parsed = CloudflareSettings.from_json(settings.pop())
+    assert parsed is not None and parsed.ports == {"media": 8000}
+
+
+def test_tunnel_rights_are_narrow() -> None:
+    docs = [d for d in yaml.safe_load_all(_chart(*CLOUDFLARE, *SCOPED).stdout) if d]
+    assert _rights(docs, "op-vastai-operator-cloudflare") == {
+        "customresourcedefinitions": ["list", "watch", "get"],
+        "namespaces": ["list", "watch", "get"],
+        "events": ["create"],
+        "vasttunnels": ["get", "list", "watch", "patch"],
+        "vasttunnels/status": ["patch"],
+        "vastenrollments": ["get"],
+        "leases": ["get", "update"],
+    }
+    operator = _rights(docs, "op-vastai-operator")
+    assert operator["vasttunnels"] == ["create", "get", "list", "delete"]
+    assert "vasttunnels/status" not in operator
+    (lease,) = [r["resourceNames"] for d in docs if d["metadata"]["name"].endswith("cloudflare-lease")
+                for r in d.get("rules", []) if "resourceNames" in r]
+    assert lease == ["op-vastai-operator-cloudflare"]
+
+
+@pytest.mark.parametrize("args, message", [
+    ((*CLOUDFLARE, "--set", "rbac.secretNamespaces={sys}"), "read the Cloudflare token"),
+    ((*CLOUDFLARE, *SCOPED, "--set", "enrollment.enabled=false"), "needs enrollment"),
+    ((*CLOUDFLARE, *SCOPED, "--set", "cloudflare.zone="), "cloudflare.zone is required"),
+])
+def test_unsafe_tunnel_values_do_not_render(args: tuple[str, ...], message: str) -> None:
+    result = _chart(*args)
+    assert result.returncode != 0
+    assert message in result.stderr
