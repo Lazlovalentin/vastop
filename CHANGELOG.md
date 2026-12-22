@@ -5,7 +5,7 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
-## Unreleased
+## 0.8.0
 
 **Breaking: the operator no longer writes templates by default.** With
 `config.templateMode: preserve` (the new default) it never creates, replaces or
@@ -54,6 +54,12 @@ before upgrading. Update the CRDs and the operator before any manifest gets a
   children one after the other instead of all at once.
 - Of several VastEnvVars with the same key on one account only the oldest writes
   it; the others are `Failed`. Deleting one of them keeps the entry.
+
+### Fixed
+
+- A finished replacement in a VastInstanceGroup kept its `maxSurge` place for two
+  minutes, so the next child waited that long. The place is now free on the next
+  sync of the child.
 
 ## 0.7.0
 
