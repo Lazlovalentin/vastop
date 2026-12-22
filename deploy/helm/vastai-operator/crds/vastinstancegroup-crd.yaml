@@ -46,6 +46,13 @@ spec:
                   properties:
                     name:
                       type: string
+                    version:
+                      type: string
+                      maxLength: 64
+                      pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+                      description: |
+                        Exact version, for example "0.0.1". See VastInstance
+                        spec.templateRef.
                 orderRef:
                   type: object
                   required: [name]
@@ -65,9 +72,14 @@ spec:
                   x-kubernetes-preserve-unknown-fields: true
                   description: |
                     VastInstance spec fields applied to every child (e.g.
-                    healthCheck, rollover, envOverrides, recreateOnRefChange,
-                    recreateOnTemplateUpdate). templateRef/orderRef/apiKeySecretRef
-                    are injected by the controller and must not be set here.
+                    healthCheck, rollover, envOverrides, onstartOverride,
+                    updateStrategy). A change reaches existing children too, and
+                    a removed field is removed from them. One that replaces
+                    rentals goes to maxSurge children at a time, the next ones
+                    follow when those are healthy.
+                    templateRef, templateBinding, orderRef, apiKeySecretRef and
+                    surge are set by the controller; a group that sets them here
+                    is Failed and changes nothing.
                 apiKeySecretRef:
                   type: object
                   required: [name]
@@ -83,9 +95,10 @@ spec:
               properties:
                 phase:
                   type: string
-                  enum: [Pending, Scaling, Ready, Degraded, Failed]
+                  enum: [Pending, Scaling, Updating, Ready, Degraded, Failed]
                   description: |
-                    Ready = all replicas Running. Scaling = children still
+                    Ready = all replicas Running and updated. Updating = all
+                    Running, some not on the current spec. Scaling = children still
                     coming up. Degraded = fewer distinct offers than replicas.
                 message:
                   type: string
@@ -95,6 +108,21 @@ spec:
                 readyReplicas:
                   type: integer
                   description: Children currently in phase Running.
+                updatedReplicas:
+                  type: integer
+                  description: Children whose rental was launched for the current spec.
+                templateBinding:
+                  type: object
+                  nullable: true
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: The Vast.ai template of templateRef.version, the same for all children.
+                previousTemplateBinding:
+                  type: object
+                  nullable: true
+                  x-kubernetes-preserve-unknown-fields: true
+                launchRequest:
+                  type: string
+                  nullable: true
                 instances:
                   type: array
                   items:
@@ -123,6 +151,9 @@ spec:
         - name: Ready
           type: integer
           jsonPath: .status.readyReplicas
+        - name: Updated
+          type: integer
+          jsonPath: .status.updatedReplicas
         - name: Order
           type: string
           jsonPath: .spec.orderRef.name

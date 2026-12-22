@@ -5,6 +5,48 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## Unreleased
+
+**Breaking: the operator no longer writes templates by default.** With
+`config.templateMode: preserve` (the new default) it never creates, replaces or
+deletes a template on Vast.ai, and a deleted VastTemplate keeps its finalizer
+until it is annotated `vast.ai/templates-handed-over: "true"`. Set `manage` for
+the old behaviour. Read
+[docs/migrate-to-template-versions.md](docs/migrate-to-template-versions.md)
+before upgrading. Update the CRDs and the operator before any manifest gets a
+`version`: an older operator ignores it and uses the VastTemplate of that name.
+
+### Added
+
+- `templateRef.version` for VastInstance and VastInstanceGroup: an exact version
+  such as `"0.0.1"`. The operator finds the private template
+  `<name>-v<version>` of a trusted creator on Vast.ai and checks it before every
+  launch. The condition `TemplateResolved` tells why a launch waits. A failed
+  lookup never touches a running rental.
+- Chart value `releasePolicy`: trusted creators, allowed images per role, allowed
+  overrides and allowed account-level env vars.
+- `onstartOverride`, and `envOverrides` checked against the policy, for versioned
+  templates. `status.launchRevision` identifies what a rental runs. One change is
+  one replacement; an equal result replaces nothing.
+- A rental of a versioned template starts only when the account-level env vars
+  are exactly what the policy allows.
+- VastInstanceGroup: `status.updatedReplicas` and the phase `Updating`.
+
+### Changed
+
+- A changed VastInstanceGroup now reaches its existing children, also the
+  removal of a field. Changes that replace rentals go to `maxSurge` children at
+  a time and stop at a failed one. After the upgrade, children that differ from
+  their group are brought in line, which can replace rentals. Edits made by
+  hand on a child are undone.
+- A VastInstanceGroup whose `instanceTemplate` sets `templateRef`,
+  `templateBinding`, `orderRef`, `apiKeySecretRef` or `surge` is now `Failed` and
+  changes nothing. These fields were ignored before.
+- In a group with the `Recreate` strategy, a changed VastTemplate replaces the
+  children one after the other instead of all at once.
+- Of several VastEnvVars with the same key on one account only the oldest writes
+  it; the others are `Failed`. Deleting one of them keeps the entry.
+
 ## 0.7.0
 
 **Breaking: Slack support is removed.** Alerts now go through Prometheus and

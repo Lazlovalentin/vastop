@@ -1,0 +1,608 @@
+{
+  "contractSha256": "8ed1028c9b71256c4b4ccc15ad7ccce4ea863f2b2276f50ceaf740305a25227a",
+  "creatorId": 42,
+  "releases": [
+    {
+      "title": "media-5090-v0.0.1",
+      "manifest": {
+        "name": "media-5090",
+        "version": "0.0.1",
+        "image": "registry.example.com/team/body-reshape-worker-vast",
+        "privateImage": true,
+        "runtype": "ssh",
+        "diskGB": 120,
+        "ports": [
+          8000,
+          8080
+        ],
+        "env": {
+          "NUM_MEDIA_WORKERS": "1",
+          "WORKER_CONFIG_PATH": "configs/media.yaml"
+        },
+        "onstart": "/app/ops/start-agent.sh --profile production"
+      },
+      "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "config": {
+        "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runtype": "ssh",
+        "disk_gb": 120,
+        "env": {
+          "NUM_MEDIA_WORKERS": "1",
+          "WORKER_CONFIG_PATH": "configs/media.yaml"
+        },
+        "ports": [
+          8000,
+          8080
+        ],
+        "onstart": "/app/ops/start-agent.sh --profile production",
+        "registry": "registry.example.com"
+      },
+      "fingerprint": "sha256:c2c9b060a7bbf346088c24996548474288ad15b48fcfb8b0dfda9a06d4e2e4e0",
+      "readback": {
+        "id": 501,
+        "hash_id": "54f4dba0ef67362e7323d1f73afdf27c",
+        "name": "media-5090-v0.0.1",
+        "creator_id": 42,
+        "private": true,
+        "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tag": "v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repo": "registry.example.com/team/body-reshape-worker-vast",
+        "runtype": "ssh",
+        "use_ssh": true,
+        "recommended_disk_space": 120.0,
+        "env": "-e NUM_MEDIA_WORKERS=1 -e WORKER_CONFIG_PATH=configs/media.yaml -p 8000:8000 -p 8080:8080",
+        "onstart": "/app/ops/start-agent.sh --profile production",
+        "docker_login_repo": "registry.example.com",
+        "docker_login_user": null,
+        "docker_login_pass": "MARKER",
+        "args_str": null,
+        "command": null,
+        "vm": false,
+        "volume_info": null,
+        "extra_filters": "{}"
+      }
+    },
+    {
+      "title": "media-5090-v0.0.2",
+      "manifest": {
+        "name": "media-5090",
+        "version": "0.0.2",
+        "image": "registry.example.com/team/body-reshape-worker-vast",
+        "privateImage": true,
+        "runtype": "ssh",
+        "diskGB": 120,
+        "ports": [
+          8000,
+          8080
+        ],
+        "env": {
+          "NUM_MEDIA_WORKERS": "2",
+          "WORKER_CONFIG_PATH": "configs/media.yaml"
+        },
+        "onstart": "/app/ops/start-agent.sh --profile production"
+      },
+      "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "config": {
+        "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runtype": "ssh",
+        "disk_gb": 120,
+        "env": {
+          "NUM_MEDIA_WORKERS": "2",
+          "WORKER_CONFIG_PATH": "configs/media.yaml"
+        },
+        "ports": [
+          8000,
+          8080
+        ],
+        "onstart": "/app/ops/start-agent.sh --profile production",
+        "registry": "registry.example.com"
+      },
+      "fingerprint": "sha256:41bfac8b4c83799a230cb4974e287cce956c03f8e566c6085f2283d93fba9dda",
+      "readback": {
+        "id": 502,
+        "hash_id": "c57a18561f0ae350767c7f4b78ac5f10",
+        "name": "media-5090-v0.0.2",
+        "creator_id": 42,
+        "private": true,
+        "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tag": "v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repo": "registry.example.com/team/body-reshape-worker-vast",
+        "runtype": "ssh",
+        "use_ssh": true,
+        "recommended_disk_space": 120.0,
+        "env": "-e NUM_MEDIA_WORKERS=2 -e WORKER_CONFIG_PATH=configs/media.yaml -p 8000:8000 -p 8080:8080",
+        "onstart": "/app/ops/start-agent.sh --profile production",
+        "docker_login_repo": "registry.example.com",
+        "docker_login_user": null,
+        "docker_login_pass": "MARKER",
+        "args_str": null,
+        "command": null,
+        "vm": false,
+        "volume_info": null,
+        "extra_filters": "{}"
+      }
+    },
+    {
+      "title": "flyaways-5090-v0.0.1",
+      "manifest": {
+        "name": "flyaways-5090",
+        "version": "0.0.1",
+        "image": "registry.example.com/team/body-reshape-worker-vast",
+        "privateImage": true,
+        "runtype": "ssh",
+        "diskGB": 120,
+        "ports": [
+          8000,
+          8080
+        ],
+        "env": {
+          "WORKER_CONFIG_PATH": "configs/flyaways.yaml"
+        },
+        "onstart": "/app/ops/start-agent.sh --profile production"
+      },
+      "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "config": {
+        "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "runtype": "ssh",
+        "disk_gb": 120,
+        "env": {
+          "WORKER_CONFIG_PATH": "configs/flyaways.yaml"
+        },
+        "ports": [
+          8000,
+          8080
+        ],
+        "onstart": "/app/ops/start-agent.sh --profile production",
+        "registry": "registry.example.com"
+      },
+      "fingerprint": "sha256:f6e57265ac4242aa190694a09ebb39ebf6bf3b2ff199e4d7f63c993d45aa69d3",
+      "readback": {
+        "id": 503,
+        "hash_id": "0335ede2ee4c4fa375902b301795106c",
+        "name": "flyaways-5090-v0.0.1",
+        "creator_id": 42,
+        "private": true,
+        "image": "registry.example.com/team/body-reshape-worker-vast:v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "tag": "v8.3.0@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "repo": "registry.example.com/team/body-reshape-worker-vast",
+        "runtype": "ssh",
+        "use_ssh": true,
+        "recommended_disk_space": 120.0,
+        "env": "-e WORKER_CONFIG_PATH=configs/flyaways.yaml -p 8000:8000 -p 8080:8080",
+        "onstart": "/app/ops/start-agent.sh --profile production",
+        "docker_login_repo": "registry.example.com",
+        "docker_login_user": null,
+        "docker_login_pass": "MARKER",
+        "args_str": null,
+        "command": null,
+        "vm": false,
+        "volume_info": null,
+        "extra_filters": "{}"
+      }
+    },
+    {
+      "title": "health-v1.0.0",
+      "manifest": {
+        "name": "health",
+        "version": "1.0.0",
+        "image": "docker.example.com/team/healthcheck",
+        "runtype": "args",
+        "diskGB": 16,
+        "onstart": "python3 /healthserver.py"
+      },
+      "image": "docker.example.com/team/healthcheck:1.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "config": {
+        "image": "docker.example.com/team/healthcheck:1.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "runtype": "args",
+        "disk_gb": 16,
+        "env": {},
+        "ports": [],
+        "onstart": "python3 /healthserver.py",
+        "registry": null
+      },
+      "fingerprint": "sha256:4a68a0202c5a54843f9cf77e8947c6e4d6bf0189d2f842f8c3784ae68190cc17",
+      "readback": {
+        "id": 504,
+        "hash_id": "34f86db4bbe6c047bd361ae2a258f003",
+        "name": "health-v1.0.0",
+        "creator_id": 42,
+        "private": true,
+        "image": "docker.example.com/team/healthcheck:1.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "tag": "1.0@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "repo": "docker.example.com/team/healthcheck",
+        "runtype": "args",
+        "use_ssh": false,
+        "recommended_disk_space": 16.0,
+        "env": null,
+        "onstart": "python3 /healthserver.py",
+        "docker_login_repo": null,
+        "docker_login_user": null,
+        "docker_login_pass": null,
+        "args_str": null,
+        "command": null,
+        "vm": false,
+        "volume_info": null,
+        "extra_filters": "{}"
+      }
+    }
+  ],
+  "invalidReferences": [
+    {
+      "title": "version '001'",
+      "name": "media-5090",
+      "version": "001",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version 'v0.0.1'",
+      "name": "media-5090",
+      "version": "v0.0.1",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '0.0.01'",
+      "name": "media-5090",
+      "version": "0.0.01",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version 'latest'",
+      "name": "media-5090",
+      "version": "latest",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '0.0'",
+      "name": "media-5090",
+      "version": "0.0",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '0.0.1-rc1'",
+      "name": "media-5090",
+      "version": "0.0.1-rc1",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '0.0.1+1'",
+      "name": "media-5090",
+      "version": "0.0.1+1",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '>=0.0.1'",
+      "name": "media-5090",
+      "version": ">=0.0.1",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '0.0.*'",
+      "name": "media-5090",
+      "version": "0.0.*",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version '0.0.1\\n'",
+      "name": "media-5090",
+      "version": "0.0.1\n",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version ''",
+      "name": "media-5090",
+      "version": "",
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version None",
+      "name": "media-5090",
+      "version": null,
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "version 1.0",
+      "name": "media-5090",
+      "version": 1.0,
+      "problem": "version must be exactly"
+    },
+    {
+      "title": "name ''",
+      "name": "",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'Media'",
+      "name": "Media",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name '-a'",
+      "name": "-a",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'a-'",
+      "name": "a-",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'a_b'",
+      "name": "a_b",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'aaaaaaaa'",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'a/b'",
+      "name": "a/b",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'медіа'",
+      "name": "медіа",
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "name 'None'",
+      "name": null,
+      "version": "0.0.1",
+      "problem": "name must be"
+    },
+    {
+      "title": "double suffix media-5090-v0.0.1",
+      "name": "media-5090-v0.0.1",
+      "version": "0.0.1",
+      "problem": "must not contain the version"
+    },
+    {
+      "title": "double suffix media-5090-v0-0-1",
+      "name": "media-5090-v0-0-1",
+      "version": "0.0.1",
+      "problem": "must not contain the version"
+    },
+    {
+      "title": "double suffix media-v1",
+      "name": "media-v1",
+      "version": "0.0.1",
+      "problem": "must not contain the version"
+    }
+  ],
+  "invalidManifests": [
+    {
+      "title": "unknown field",
+      "path": [
+        "templateHash"
+      ],
+      "value": "x",
+      "problem": "unknown field templateHash"
+    },
+    {
+      "title": "inline registry login",
+      "path": [
+        "imageLogin"
+      ],
+      "value": "MARKER",
+      "problem": "unknown field imageLogin"
+    },
+    {
+      "title": "tag in the repository",
+      "path": [
+        "image"
+      ],
+      "value": "registry.example.com/team/body-reshape-worker-vast:v1",
+      "problem": "without a tag"
+    },
+    {
+      "title": "privateImage as text",
+      "path": [
+        "privateImage"
+      ],
+      "value": "yes",
+      "problem": "privateImage must be"
+    },
+    {
+      "title": "runtype",
+      "path": [
+        "runtype"
+      ],
+      "value": "jupyter",
+      "problem": "runtype must be"
+    },
+    {
+      "title": "disk '120'",
+      "path": [
+        "diskGB"
+      ],
+      "value": "120",
+      "problem": "disk must be"
+    },
+    {
+      "title": "disk True",
+      "path": [
+        "diskGB"
+      ],
+      "value": true,
+      "problem": "disk must be"
+    },
+    {
+      "title": "disk 0",
+      "path": [
+        "diskGB"
+      ],
+      "value": 0,
+      "problem": "disk must be"
+    },
+    {
+      "title": "disk None",
+      "path": [
+        "diskGB"
+      ],
+      "value": null,
+      "problem": "disk must be"
+    },
+    {
+      "title": "port range",
+      "path": [
+        "ports"
+      ],
+      "value": [
+        70000
+      ],
+      "problem": "ports must be"
+    },
+    {
+      "title": "duplicate port",
+      "path": [
+        "ports"
+      ],
+      "value": [
+        80,
+        80
+      ],
+      "problem": "duplicates"
+    },
+    {
+      "title": "ports as text",
+      "path": [
+        "ports"
+      ],
+      "value": "8000",
+      "problem": "ports must be"
+    },
+    {
+      "title": "blank onstart",
+      "path": [
+        "onstart"
+      ],
+      "value": "  ",
+      "problem": "onstart must not be empty"
+    },
+    {
+      "title": "credential in onstart",
+      "path": [
+        "onstart"
+      ],
+      "value": "curl https://u:MARKER@example.com",
+      "problem": "onstart contains a credential"
+    },
+    {
+      "title": "HF_TOKEN in onstart",
+      "path": [
+        "onstart"
+      ],
+      "value": "export HF_TOKEN=MARKER\n/app/start.sh",
+      "problem": "onstart sets HF_TOKEN"
+    },
+    {
+      "title": "env is a list",
+      "path": [
+        "env"
+      ],
+      "value": [
+        "A=b"
+      ],
+      "problem": "env must be a mapping"
+    },
+    {
+      "title": "env number",
+      "path": [
+        "env",
+        "N"
+      ],
+      "value": 1,
+      "problem": "env N must be a string"
+    },
+    {
+      "title": "env value 'a b'",
+      "path": [
+        "env",
+        "N"
+      ],
+      "value": "a b",
+      "problem": "whitespace, a quote or a backslash"
+    },
+    {
+      "title": "env value \"a'b\"",
+      "path": [
+        "env",
+        "N"
+      ],
+      "value": "a'b",
+      "problem": "whitespace, a quote or a backslash"
+    },
+    {
+      "title": "env value 'a\"b'",
+      "path": [
+        "env",
+        "N"
+      ],
+      "value": "a\"b",
+      "problem": "whitespace, a quote or a backslash"
+    },
+    {
+      "title": "env value 'a\\\\b'",
+      "path": [
+        "env",
+        "N"
+      ],
+      "value": "a\\b",
+      "problem": "whitespace, a quote or a backslash"
+    },
+    {
+      "title": "env name",
+      "path": [
+        "env",
+        "A=MARKER"
+      ],
+      "value": "x",
+      "problem": "name that is not valid"
+    },
+    {
+      "title": "operator env",
+      "path": [
+        "env",
+        "VASTOP_LAUNCH_ID"
+      ],
+      "value": "x",
+      "problem": "reserved"
+    },
+    {
+      "title": "secret by name",
+      "path": [
+        "env",
+        "REDIS_PASSWORD"
+      ],
+      "value": "MARKER",
+      "problem": "env REDIS_PASSWORD looks like a credential"
+    },
+    {
+      "title": "HF_TOKEN",
+      "path": [
+        "env",
+        "HF_TOKEN"
+      ],
+      "value": "MARKER",
+      "problem": "env HF_TOKEN looks like a credential"
+    },
+    {
+      "title": "secret by value",
+      "path": [
+        "env",
+        "REDIS_URL"
+      ],
+      "value": "rediss://u:MARKER@redis.example.com",
+      "problem": "env REDIS_URL looks like a credential"
+    }
+  ]
+}

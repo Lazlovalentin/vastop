@@ -47,10 +47,17 @@ spec:
                 templateRef:
                   type: object
                   required: [name]
-                  description: Reference to a VastTemplate in the same namespace.
+                  description: |
+                    With version: the private Vast.ai template <name>-v<version>,
+                    published by CI. Without: a VastTemplate in the same namespace.
                   properties:
                     name:
                       type: string
+                    version:
+                      type: string
+                      maxLength: 64
+                      pattern: '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+                      description: Exact version, for example "0.0.1".
                 orderRef:
                   type: object
                   required: [name]
@@ -64,6 +71,12 @@ spec:
                         Pin a specific offer from the Order's status.matchingOffers
                         instead of the cheapest. Set by VastInstanceGroup to spread
                         replicas across distinct offers; leave unset for cheapest.
+                templateBinding:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  description: |
+                    Set by VastInstanceGroup; the template all its children must
+                    get for templateRef.version. A launch with another one is refused.
                 surge:
                   type: object
                   description: Set by VastInstanceGroup; caps concurrent replacement rentals.
@@ -83,7 +96,18 @@ spec:
                   type: object
                   additionalProperties:
                     type: string
-                  description: Optional per-instance overrides merged on top of template.spec.env.
+                  description: |
+                    Per-instance overrides merged on top of the template's env.
+                    With templateRef.version only the keys and values that the
+                    operator's release policy lists for the role, and a change
+                    replaces the rental through updateStrategy.
+                onstartOverride:
+                  type: string
+                  minLength: 1
+                  description: |
+                    Replaces the template's whole start command. Needs
+                    templateRef.version, and the command must be listed in the
+                    operator's release policy.
                 healthCheck:
                   type: object
                   required: [port]
@@ -271,9 +295,144 @@ spec:
                 machineId:
                   type: integer
                   nullable: true
+                conditions:
+                  type: array
+                  description: |
+                    TemplateResolved: whether the template of templateRef.version
+                    was confirmed on Vast.ai. While False nothing new is rented;
+                    existing rentals stay. Reasons: TemplateNotFound,
+                    TemplateAmbiguous, TemplateRejected, TemplateDrifted,
+                    TemplateLookupFailed.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                templateLookup:
+                  type: object
+                  nullable: true
+                  description: The failed search for the template and the time of the next one.
+                  properties:
+                    request:
+                      type: string
+                      description: Launch request (see launchRequest) that failed.
+                    reason:
+                      type: string
+                    failures:
+                      type: integer
+                    retryAt:
+                      type: string
+                      format: date-time
+                templateBinding:
+                  type: object
+                  nullable: true
+                  description: Versioned template the serving rental was launched from.
+                  properties:
+                    name:
+                      type: string
+                    version:
+                      type: string
+                    fullName:
+                      type: string
+                    creatorId:
+                      type: integer
+                    id:
+                      type: integer
+                    hashId:
+                      type: string
+                    fingerprint:
+                      type: string
+                rolloverTemplateBinding:
+                  type: object
+                  nullable: true
+                  description: Versioned template of the replacement in flight.
+                  properties:
+                    name:
+                      type: string
+                    version:
+                      type: string
+                    fullName:
+                      type: string
+                    creatorId:
+                      type: integer
+                    id:
+                      type: integer
+                    hashId:
+                      type: string
+                    fingerprint:
+                      type: string
+                candidateTemplateBinding:
+                  type: object
+                  nullable: true
+                  description: Versioned template of the last launch, stored before the create.
+                  properties:
+                    name:
+                      type: string
+                    version:
+                      type: string
+                    fullName:
+                      type: string
+                    creatorId:
+                      type: integer
+                    id:
+                      type: integer
+                    hashId:
+                      type: string
+                    fingerprint:
+                      type: string
+                previousTemplateBinding:
+                  type: object
+                  nullable: true
+                  description: Versioned template that served before, for a rollback.
+                  properties:
+                    name:
+                      type: string
+                    version:
+                      type: string
+                    fullName:
+                      type: string
+                    creatorId:
+                      type: integer
+                    id:
+                      type: integer
+                    hashId:
+                      type: string
+                    fingerprint:
+                      type: string
+                launchRequest:
+                  type: string
+                  nullable: true
+                  description: Digest of the template reference and overrides the rental was launched for.
+                launchRevision:
+                  type: string
+                  nullable: true
+                  description: |
+                    Digest of what the rental runs: template hash and content,
+                    allowed overrides and the version of the release policy.
+                    Without one-time values, prices or times.
+                rolloverLaunchRequest:
+                  type: string
+                  nullable: true
+                rolloverLaunchRevision:
+                  type: string
+                  nullable: true
                 resolvedTemplate:
                   type: string
-                  description: Generation+name of the template used at create time.
+                  description: |
+                    Template used at create time: <name>@<generation> of a VastTemplate
+                    or <name>@v<version>.
                 resolvedTemplateHash:
                   type: string
                   nullable: true

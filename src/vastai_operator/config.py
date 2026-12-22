@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from .release_policy import ReleasePolicy
 
 _IN_CLUSTER_NAMESPACE = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
 
@@ -15,6 +17,13 @@ def _lease_namespace() -> str:
     if configured or not _IN_CLUSTER_NAMESPACE.is_file():
         return configured
     return _IN_CLUSTER_NAMESPACE.read_text().strip()
+
+
+def _preserve_templates() -> bool:
+    mode = os.getenv("VAST_TEMPLATE_MODE", "preserve")
+    if mode not in ("preserve", "manage"):
+        raise ValueError("VAST_TEMPLATE_MODE must be preserve or manage")
+    return mode == "preserve"
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,10 @@ class OperatorConfig:
     lease_renew_deadline_seconds: float = 20.0
     lease_retry_seconds: float = 5.0
     default_api_key_env: str = "VAST_API_KEY"
+    # CI owns the templates on Vast.ai: never create, change or delete one,
+    # also not for a VastTemplate that is edited, retired or deleted.
+    preserve_templates: bool = True
+    release_policy: ReleasePolicy = field(default_factory=ReleasePolicy)
 
     @classmethod
     def from_env(cls) -> OperatorConfig:
@@ -57,6 +70,8 @@ class OperatorConfig:
             lease_duration_seconds=float(os.getenv("VAST_LEASE_DURATION", "30")),
             lease_renew_deadline_seconds=float(os.getenv("VAST_LEASE_RENEW_DEADLINE", "20")),
             lease_retry_seconds=float(os.getenv("VAST_LEASE_RETRY", "5")),
+            preserve_templates=_preserve_templates(),
+            release_policy=ReleasePolicy.from_json(os.getenv("VAST_RELEASE_POLICY", "")),
         )
 
 

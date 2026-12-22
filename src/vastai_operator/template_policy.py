@@ -16,29 +16,16 @@ Two jobs:
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-# Key names that hold credentials. Matched on the upper-cased key.
-_SECRET_KEY_RE = re.compile(
-    r"(PASSWORD|PASSWD|SECRET|TOKEN|PRIVATE_?KEY|API_?KEY|ACCESS_?KEY|CREDENTIAL|HMAC|"
-    r"CLIENT_?KEY|AUTH)"
-)
-# Values that carry credentials whatever the key is called.
-_SECRET_VALUE_RES = (
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]+@", re.IGNORECASE),  # user:pass@ URL
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{16,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key id
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),  # GitHub token
-    re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"),  # Hugging Face token
-    re.compile(r"\bdop_v1_[a-f0-9]{40,}\b"),  # DigitalOcean token
-)
+from .template_release import drift, secret_env_keys, spec_hash
+
+__all__ = ["drift", "secret_env_keys", "spec_hash"]
+
 _DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 
 
@@ -93,16 +80,6 @@ def image_findings(image: str | None, policy: TemplatePolicy) -> list[str]:
     if last.rsplit(":", 1)[1] == "latest":
         return [f"image {image} uses the mutable tag latest"]
     return []
-
-
-def secret_env_keys(env: Mapping[str, Any]) -> list[str]:
-    """Env keys whose name or value looks like a credential. Values never leave."""
-    hits = []
-    for key, value in env.items():
-        text = "" if value is None else str(value)
-        if _SECRET_KEY_RE.search(key.upper()) or any(r.search(text) for r in _SECRET_VALUE_RES):
-            hits.append(key)
-    return sorted(hits)
 
 
 def spec_findings(spec: Mapping[str, Any], policy: TemplatePolicy) -> list[str]:
@@ -213,26 +190,3 @@ def normalize_request(kwargs: Mapping[str, Any]) -> dict[str, Any]:
         "private": bool(kwargs.get("private", True)),
         "registry": login.split(" ", 1)[0] or None,
     }
-
-
-def spec_hash(normalized: Mapping[str, Any]) -> str:
-    """sha256 over the normalized template. Env values are inside, so never log the input."""
-    blob = json.dumps(normalized, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(blob.encode()).hexdigest()
-
-
-def drift(expected: Mapping[str, Any], actual: Mapping[str, Any]) -> list[str]:
-    """Fields that differ, named without their values (env values may be secret)."""
-    out = []
-    for field in sorted(set(expected) | set(actual)):
-        want, got = expected.get(field), actual.get(field)
-        if field == "env":
-            want, got = dict(want or {}), dict(got or {})
-            out += [f"env {k} missing on Vast.ai" for k in sorted(set(want) - set(got))]
-            out += [f"env {k} not declared in the template" for k in sorted(set(got) - set(want))]
-            out += [f"env {k} differs" for k in sorted(set(want) & set(got)) if want[k] != got[k]]
-        elif field == "runtype" and {want, got} <= {"ssh", "ssh_proxy", "ssh_direct"}:
-            continue  # Vast.ai reports any ssh flavour as use_ssh
-        elif want != got:
-            out.append(f"{field} differs")
-    return out

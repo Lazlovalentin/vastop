@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,9 +37,16 @@ class TemplateSpec:
     template_hash_id: str | None = None
     template_phase: str | None = None
     policy: TemplatePolicy = field(default_factory=TemplatePolicy)
+    # Set for a versioned template: what was found on Vast.ai (status shape).
+    binding: dict[str, Any] | None = None
+    # Digest of what the manifest asks for, and of what the rental then runs.
+    launch_request: str | None = None
+    launch_revision: str | None = None
 
     @property
     def resolved_marker(self) -> str:
+        if self.binding:
+            return release_marker(self.binding)
         return f"{self.name}@{self.generation}"
 
     @property
@@ -66,6 +74,16 @@ class OrderPick:
 
 def _custom() -> k8s_client.CustomObjectsApi:
     return k8s_client.CustomObjectsApi()
+
+
+def is_versioned(spec: Mapping[str, Any]) -> bool:
+    """Whether templateRef names a release on Vast.ai instead of a VastTemplate."""
+    return "version" in (spec.get("templateRef") or {})
+
+
+def release_marker(ref: Mapping[str, Any]) -> str:
+    """Marker of a versioned template; a VastTemplate's is ``name@generation``."""
+    return f"{ref['name']}@v{ref['version']}"
 
 
 def fetch_template(namespace: str, name: str) -> TemplateSpec:

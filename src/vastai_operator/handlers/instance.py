@@ -9,13 +9,19 @@ from typing import Any
 
 import kopf
 
-from .. import operations, surge
+from .. import operations, releases, surge
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
 from ..launcher import LaunchError, LaunchResult, launch_instance, was_launched
 from ..operations import Journal, OperationBlocked, OperationPending, Ref
 from ..problems import OPERATION_BLOCKED, WORKER_UNHEALTHY, current_problems
-from ..resolver import fetch_template, resolve_api_key
+from ..releases import TemplateUnresolved, launch_request
+from ..resolver import (
+    TemplateSpec,
+    fetch_template,
+    is_versioned,
+    resolve_api_key,
+)
 from ..timeutils import seconds_since
 from ..vast_client import InstanceState, NotOwnedError, VastAPIError, VastClient
 
@@ -60,6 +66,16 @@ class Replacement:
     reason: str
     require_healthy: bool
     message: str
+    # False for a changed manifest: a rental that already runs it is kept.
+    always: bool = True
+
+
+class SameLaunchError(Exception):
+    """The changed manifest gives the launch the rental already has."""
+
+    def __init__(self, template: TemplateSpec) -> None:
+        super().__init__("the rental already runs this configuration")
+        self.template = template
 
 
 @dataclass(frozen=True)
@@ -125,6 +141,8 @@ class RestartConfig:
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
 PLURAL = "vastinstances"
+# With a versioned templateRef these spec fields decide what the rental runs.
+_VERSIONED_LAUNCH_FIELDS = {("templateRef",), ("onstartOverride",), ("envOverrides",)}
 
 
 def _client_for(spec: dict[str, Any], ref: Ref) -> VastClient:
@@ -152,6 +170,7 @@ async def _launch_and_patch(
     logger: logging.Logger,
     *,
     avoid_offers: set[int] | frozenset[int] = frozenset(),
+    template: TemplateSpec | None = None,
 ) -> LaunchResult:
     patch.status["phase"] = "Resolving"
     # In a group, stay off the offers and hosts the sibling replicas hold.
@@ -160,7 +179,7 @@ async def _launch_and_patch(
         result = await launch_instance(
             spec, ref.namespace, journal=Journal(ref, operations.SERVING, status),
             exclude_offers=sibling_offers, avoid_offers=avoid_offers,
-            exclude_hosts=sibling_hosts,
+            exclude_hosts=sibling_hosts, template=template,
         )
     except LaunchError as exc:
         raise kopf.TemporaryError(str(exc), delay=60) from exc
@@ -231,10 +250,15 @@ async def _settle(
 
 def _built_from_refs(spec: dict[str, Any], status: dict[str, Any], prefix: str) -> bool:
     """Whether the rental recorded under ``prefix`` uses the refs of the spec."""
-    return all(
-        str(status.get(prefix + kind) or "").split("@", 1)[0] == spec[ref_field]["name"]
-        for kind, ref_field in (("Template", "templateRef"), ("Order", "orderRef"))
-    )
+    order = str(status.get(prefix + "Order") or "").split("@", 1)[0]
+    if order != spec["orderRef"]["name"]:
+        return False
+    if is_versioned(spec):
+        request = "launchRequest" if prefix == "resolved" else "rolloverLaunchRequest"
+        return bool(status.get(request) == launch_request(spec))
+    # Any generation counts here; _check_template_drift compares those.
+    name, _, generation = str(status.get(prefix + "Template") or "").partition("@")
+    return name == spec["templateRef"]["name"] and not generation.startswith("v")
 
 
 async def _already_replaced(
@@ -283,11 +307,14 @@ async def _update(
             await _launch_and_patch(spec, status, patch, ref, logger)
         return
 
-    watched = {
+    changed = {tuple(d.field) for d in diff if d.field}
+    watched: set[tuple[str, ...]] = {
         ("spec", "templateRef", "name"),
+        ("spec", "templateRef", "version"),
         ("spec", "orderRef", "name"),
     }
-    changed = {tuple(d.field) for d in diff if d.field}
+    if is_versioned(spec):
+        watched |= {d for d in changed if d[1:2] in _VERSIONED_LAUNCH_FIELDS}
     if not changed.intersection(watched):
         return
 
@@ -303,12 +330,43 @@ async def _update(
     if await _already_replaced(spec, status, patch, ref):
         return
     logger.info("Refs changed (%s); replacing instance %s", changed, status["instanceId"])
-    await _replace_after_ref_change(spec, status, patch, ref, logger)
+    try:
+        await _replace_after_ref_change(spec, status, patch, ref, logger)
+    except SameLaunchError as exc:
+        _keep_rental(patch, exc, logger)
 
 
-async def _check_launchable(client: VastClient, status: dict[str, Any], ref: Ref) -> None:
+def _keep_rental(patch: kopf.Patch, same: SameLaunchError, logger: logging.Logger) -> None:
+    patch.status["launchRequest"] = same.template.launch_request
+    patch.status["launchRevision"] = same.template.launch_revision
+    patch.status["templateBinding"] = same.template.binding
+    patch.status["resolvedTemplate"] = same.template.resolved_marker
+    patch.status["replacementWait"] = None
+    logger.info("Not replacing: %s", same)
+
+
+async def _refuse_same_launch(
+    client: VastClient, spec: dict[str, Any], status: dict[str, Any],
+    template: TemplateSpec | None,
+) -> None:
+    """A changed manifest that gives the launch the serving rental already has."""
+    order = str(status.get("resolvedOrder") or "").split("@", 1)[0]
+    if template is None or order != spec["orderRef"]["name"]:
+        return
+    revision = status.get("launchRevision")
+    if revision is None and status.get("resolvedTemplateHash") == template.template_hash_id:
+        state = await client.get_instance(int(status["instanceId"]))
+        if state is not None and releases.runs_template(state, template):
+            raise SameLaunchError(template)
+    if revision is not None and template.launch_revision == revision:
+        raise SameLaunchError(template)
+
+
+async def _check_launchable(
+    client: VastClient, spec: dict[str, Any], status: dict[str, Any], ref: Ref
+) -> TemplateSpec | None:
     """Before destroying a rental to replace it: would the launch be allowed?"""
-    await Journal(ref, operations.SERVING, status).open(client)
+    return await releases.prepare(client, spec, Journal(ref, operations.SERVING, status))
 
 
 def _observe_only_lifted(diff: kopf.Diff) -> bool:
@@ -336,20 +394,21 @@ async def _replace_after_ref_change(
         granted = await _gated_replacement(
             spec, status, patch, ref,
             Replacement(REASON_BLUE_GREEN, strategy.require_healthy,
-                        "Blue-green update after ref change"),
+                        "Blue-green update after ref change", always=False),
         )
         if not granted:
             # Nothing was rented; kopf replays this diff after the delay.
             raise kopf.TemporaryError("waiting for a surge slot", delay=30)
         return
 
-    await _check_launchable(client, status, ref)
+    template = await _check_launchable(client, spec, status, ref)
+    await _refuse_same_launch(client, spec, status, template)
     await client.destroy_instance(int(status["instanceId"]))
     patch.status["instanceId"] = None
     patch.status["phase"] = "Resolving"
     patch.status["message"] = "Recreating after ref change"
     try:
-        await _launch_and_patch(spec, status, patch, ref, logger)
+        await _launch_and_patch(spec, status, patch, ref, logger, template=template)
     except kopf.TemporaryError as exc:
         # The old rental is already destroyed. Raising would make kopf replay
         # this same diff later, by which time the sync timer has relaunched --
@@ -421,8 +480,8 @@ def _check_template_drift(
         return False
     template_ref = spec.get("templateRef") or {}
     name = template_ref.get("name")
-    if not name:
-        return False
+    if not name or is_versioned(spec):
+        return False  # a version never changes; _refs_changed sees another one
     try:
         template = fetch_template(namespace, name)
     except kopf.TemporaryError:
@@ -443,7 +502,7 @@ def _adopt_unchanged_template(
     """Move the marker to the template's new generation when its hash is unchanged."""
     name = (spec.get("templateRef") or {}).get("name")
     launched_hash = status.get("resolvedTemplateHash")
-    if not name or not launched_hash:
+    if not name or not launched_hash or is_versioned(spec):
         return
     try:
         template = fetch_template(namespace, name)
@@ -467,7 +526,14 @@ async def sync_status(
 ) -> None:
     ref = Ref(namespace, name, uid)
     async with operations.exclusive(ref, patch) as live:
-        await _sync(live["spec"], live["status"], patch, ref, logger)
+        # The status now shows what an earlier tick rented, so its claim is over.
+        surge.release(live["spec"], namespace, name)
+        try:
+            await _sync(live["spec"], live["status"], patch, ref, logger)
+        except TemplateUnresolved as exc:
+            # Raising would hold back the next ticks, which mirror the rental.
+            # status.templateLookup says when to search again.
+            logger.warning("Launch postponed: %s", exc)
 
 
 async def _sync(
@@ -497,13 +563,21 @@ async def _sync(
     replacement_started = False
     in_flight = bool(status.get("rolloverInstanceId"))
     drift = not in_flight and _drifted(spec, status, patch, ref.namespace)
+    if drift and not strategy.blue_green and not _may_recreate(spec, status, patch, ref):
+        drift = False
     if drift and strategy.blue_green:
         replacement_started = await _replace_after_drift(
             spec, status, patch, ref, strategy, logger
         )
     elif drift:
-        await _recreate_after_drift(spec, status, patch, ref, logger)
-        return
+        try:
+            await _recreate_after_drift(spec, status, patch, ref, logger)
+            return
+        except TemplateUnresolved as exc:
+            logger.warning("Keeping instance %s: %s", instance_id, exc)
+        except SameLaunchError as exc:
+            _keep_rental(patch, exc, logger)
+        surge.release(spec, ref.namespace, ref.name)
 
     client = _client_for(spec, ref)
     state: InstanceState | None = await client.get_instance(int(instance_id))
@@ -530,19 +604,22 @@ async def _sync(
     await _maybe_rollover(spec, status, patch, state, client, ref, logger)
 
 
-def _order_changed(spec: dict[str, Any], status: dict[str, Any]) -> bool:
-    """An orderRef change on_update did not act on (made during ObserveOnly, or
-    while an older launch was still being settled)."""
-    launched_from = status.get("resolvedOrder")
-    if not launched_from or not spec.get("recreateOnRefChange", True):
+def _refs_changed(spec: dict[str, Any], status: dict[str, Any]) -> bool:
+    """A ref change on_update did not act on (made during ObserveOnly, or while
+    an older launch was still being settled)."""
+    if not spec.get("recreateOnRefChange", True):
         return False
-    return str(launched_from).split("@", 1)[0] != (spec.get("orderRef") or {}).get("name")
+    order, template = status.get("resolvedOrder"), status.get("resolvedTemplate")
+    if order and str(order).split("@", 1)[0] != (spec.get("orderRef") or {}).get("name"):
+        return True
+    versions = is_versioned(spec) or bool(status.get("templateBinding"))
+    return versions and bool(template) and not _built_from_refs(spec, status, "resolved")
 
 
 def _drifted(
     spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, namespace: str
 ) -> bool:
-    if _check_template_drift(spec, status, namespace) or _order_changed(spec, status):
+    if _check_template_drift(spec, status, namespace) or _refs_changed(spec, status):
         return True
     _adopt_unchanged_template(spec, status, patch, namespace)
     return False
@@ -655,6 +732,19 @@ async def _sync_without_launching(
     patch.status["message"] = f"Instance {instance_id} not found on Vast.ai"
 
 
+def _may_recreate(
+    spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, ref: Ref
+) -> bool:
+    """In a group, a serving rental is given up only while enough siblings serve.
+    A changed VastTemplate or policy version reaches all children at once."""
+    if not surge.serving(status):
+        return True
+    granted, why = surge.acquire(spec, ref.namespace, ref.name, recreate=True)
+    if not granted:
+        patch.status["replacementWait"] = f"Recreate deferred: {why}"
+    return granted
+
+
 async def _replace_after_drift(
     spec: dict[str, Any],
     status: dict[str, Any],
@@ -673,8 +763,11 @@ async def _replace_after_drift(
         started = await _gated_replacement(
             spec, status, patch, ref,
             Replacement(REASON_BLUE_GREEN, strategy.require_healthy,
-                        "Blue-green update after VastTemplate change"),
+                        "Blue-green update after VastTemplate change", always=False),
         )
+    except SameLaunchError as exc:
+        _keep_rental(patch, exc, logger)
+        return False
     except kopf.TemporaryError as exc:
         # Keep mirroring the serving rental; the next tick retries.
         logger.warning("Blue-green replacement not launched: %s", exc)
@@ -703,7 +796,8 @@ async def _recreate_after_drift(
         instance_id,
     )
     client = _client_for(spec, ref)
-    await _check_launchable(client, status, ref)
+    template = await _check_launchable(client, spec, status, ref)
+    await _refuse_same_launch(client, spec, status, template)
     try:
         await client.destroy_instance(instance_id)
     except VastAPIError as exc:
@@ -715,7 +809,7 @@ async def _recreate_after_drift(
     patch.status["instanceId"] = None
     patch.status["phase"] = "Resolving"
     patch.status["message"] = "Recreating after VastTemplate update"
-    await _launch_and_patch(spec, status, patch, ref, logger)
+    await _launch_and_patch(spec, status, patch, ref, logger, template=template)
 
 
 async def _rental_gone(
@@ -746,7 +840,7 @@ def _mirror_state(
     spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, state: InstanceState
 ) -> str:
     """Copy the live rental state into status; returns the phase."""
-    start_failure = state.start_failure
+    start_failure = _start_failure(state, status.get("templateBinding"))
     phase = "Failed" if start_failure else _phase_from_status(state.status)
     _set_phase(status, patch, phase)
     patch.status["publicIp"] = state.public_ip
@@ -770,6 +864,12 @@ def _mirror_state(
     if external is not None:
         patch.status["healthExternalPort"] = external
     return phase
+
+
+def _start_failure(state: InstanceState, binding: dict[str, Any] | None) -> str | None:
+    if operations.wrong_template(binding, state.template_hash):
+        return f"the rental runs template {state.template_hash}, not the requested version"
+    return state.start_failure
 
 
 def _set_phase(status: dict[str, Any], patch: kopf.Patch, phase: str) -> None:
@@ -847,8 +947,9 @@ async def _restart(
         return
 
     logger.warning("Restarting VastInstance: %s", reason)
+    template = None
     if client is not None and destroy_id is not None:
-        await _check_launchable(client, status, ref)
+        template = await _check_launchable(client, spec, status, ref)
         try:
             await client.destroy_instance(destroy_id)
         except VastAPIError as exc:
@@ -864,7 +965,7 @@ async def _restart(
     patch.status["lastRestartReason"] = reason
     # The machine that just failed us is not a good place for the next rental.
     await _launch_and_patch(
-        spec, status, patch, ref, logger, avoid_offers=_rented_offers(status)
+        spec, status, patch, ref, logger, avoid_offers=_rented_offers(status), template=template
     )
 
 
@@ -903,10 +1004,17 @@ def _live_template_marker(spec: dict[str, Any], namespace: str) -> str | None:
     name = (spec.get("templateRef") or {}).get("name")
     if not name:
         return None
+    if is_versioned(spec):
+        return launch_request(spec)
     try:
         return fetch_template(namespace, name).resolved_marker
     except kopf.TemporaryError:
         return None
+
+
+def _replacement_marker(status: dict[str, Any]) -> Any:
+    """What :func:`_live_template_marker` returned when the replacement was started."""
+    return status.get("rolloverLaunchRequest") or status.get("rolloverResolvedTemplate")
 
 
 async def _destroy_or_retry(client: VastClient, instance_id: int) -> None:
@@ -937,14 +1045,20 @@ async def _start_replacement(
     plan: Replacement,
 ) -> None:
     """Launch a replacement rental next to the current one (rollover slot)."""
+    journal = Journal(
+        ref, operations.REPLACEMENT, status,
+        reason=plan.reason, require_healthy=plan.require_healthy,
+    )
+    template = None
+    if is_versioned(spec):
+        client = _client_for(spec, ref)
+        template = await releases.resolve(client, spec, journal)
+        if not plan.always:
+            await _refuse_same_launch(client, spec, status, template)
     try:
         sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
         result = await launch_instance(
-            spec, ref.namespace,
-            journal=Journal(
-                ref, operations.REPLACEMENT, status,
-                reason=plan.reason, require_healthy=plan.require_healthy,
-            ),
+            spec, ref.namespace, journal=journal, template=template,
             exclude_offers=_rented_offers(status) | sibling_offers
             | {int(o) for o in status.get("replacementFailedOffers") or []},
             exclude_hosts=sibling_hosts,
@@ -1051,7 +1165,7 @@ async def _drop_failed_replacement(
     logger.warning("Replacement %s failed to start (%s); dropping it", new_id, failure)
     _clear_rollover(patch)
     if len(failed) >= MAX_REPLACEMENT_START_FAILURES and reason == REASON_BLUE_GREEN:
-        patch.status["blueGreenFailedTemplate"] = status.get("rolloverResolvedTemplate")
+        patch.status["blueGreenFailedTemplate"] = _replacement_marker(status)
         patch.status["replacementFailedOffers"] = []
         patch.status["message"] = (
             f"Blue-green update aborted: {len(failed)} replacements failed to start"
@@ -1111,9 +1225,9 @@ async def _finish_rollover(
         logger.warning("Rollover replacement %s disappeared; will relaunch", new_id)
         _clear_rollover(patch)
         return
-    if new_state.start_failure:
-        await _drop_failed_replacement(status, patch, client, new_id, reason,
-                                       new_state.start_failure, logger)
+    failure = _start_failure(new_state, status.get("rolloverTemplateBinding"))
+    if failure:
+        await _drop_failed_replacement(status, patch, client, new_id, reason, failure, logger)
         return
 
     require_healthy = _requires_healthy(status, cfg)
@@ -1173,7 +1287,7 @@ async def _abort_if_timed_out(
         new_id, elapsed, old_id,
     )
     await _destroy_or_retry(client, new_id)
-    patch.status["blueGreenFailedTemplate"] = status.get("rolloverResolvedTemplate")
+    patch.status["blueGreenFailedTemplate"] = _replacement_marker(status)
     patch.status["message"] = (
         f"Blue-green update aborted: replacement {new_id} not healthy "
         f"within {timeout}s; still serving {old_id}"
@@ -1197,6 +1311,9 @@ def _promote_replacement(
     patch.status["machineId"] = status.get("rolloverMachineId")
     patch.status["resolvedTemplate"] = status.get("rolloverResolvedTemplate")
     patch.status["resolvedTemplateHash"] = status.get("rolloverResolvedTemplateHash")
+    patch.status["templateBinding"] = status.get("rolloverTemplateBinding")
+    patch.status["launchRequest"] = status.get("rolloverLaunchRequest")
+    patch.status["launchRevision"] = status.get("rolloverLaunchRevision")
     patch.status["replacementFailedOffers"] = []
     patch.status["resolvedOrder"] = status.get("rolloverResolvedOrder")
     patch.status["lastLaunchTime"] = status.get("rolloverLaunchTime")
@@ -1250,6 +1367,9 @@ def _clear_rollover(patch: kopf.Patch) -> None:
     patch.status["rolloverLaunchTime"] = None
     patch.status["rolloverResolvedTemplate"] = None
     patch.status["rolloverResolvedTemplateHash"] = None
+    patch.status["rolloverTemplateBinding"] = None
+    patch.status["rolloverLaunchRequest"] = None
+    patch.status["rolloverLaunchRevision"] = None
     patch.status["rolloverResolvedOrder"] = None
     patch.status["rolloverReason"] = None
     patch.status["rolloverRequireHealthy"] = None

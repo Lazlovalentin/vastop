@@ -133,6 +133,7 @@ class Cluster:
         api_key_secret: str | None = None,
         config: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
+        release_policy: dict[str, Any] | None = None,
     ) -> None:
         """helm upgrade --install, replacing CRDs first like Flux CreateReplace.
 
@@ -153,6 +154,7 @@ class Cluster:
                 "syncIntervalSeconds": 4,
                 "healthProbeIntervalSeconds": 3,
                 "orderRefreshSeconds": 8,
+                "templateMode": "manage",  # most scenarios use VastTemplates
                 **(config or {}),
             },
             "vastApiKey": (
@@ -162,6 +164,7 @@ class Cluster:
             ),
             "extraEnv": [{"name": k, "value": v} for k, v in env.items()],
             **({"metrics": metrics} if metrics else {}),
+            **({"releasePolicy": release_policy} if release_policy else {}),
         }
         path = Path(os.environ.get("TMPDIR", "/tmp")) / "vastop-e2e-values.json"
         path.write_text(json.dumps(values))
@@ -285,7 +288,8 @@ class FakeAdmin:
             self.base + path,
             data=data,
             method=method,
-            headers={"Content-Type": "application/json"},
+            # Outside /_admin/ the fake asks for some key, like Vast.ai.
+            headers={"Content-Type": "application/json", "Authorization": "Bearer test"},
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read() or b"null")

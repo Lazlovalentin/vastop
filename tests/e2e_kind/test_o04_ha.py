@@ -58,6 +58,7 @@ class Operators:
             "VAST_SYNC_INTERVAL": "3",
             "VAST_ORDER_REFRESH": "5",
             "VAST_CREATE_SETTLE_SECONDS": "15",
+            "VAST_TEMPLATE_MODE": "manage",
         }
         self.procs: dict[str, subprocess.Popen[bytes]] = {}
 

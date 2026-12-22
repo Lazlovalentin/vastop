@@ -47,6 +47,10 @@ spec:
               value: {{ .Values.config.syncIntervalSeconds | quote }}
             - name: VAST_HEALTH_PROBE_INTERVAL
               value: {{ .Values.config.healthProbeIntervalSeconds | quote }}
+            - name: VAST_TEMPLATE_MODE
+              value: {{ .Values.config.templateMode | quote }}
+            - name: VAST_RELEASE_POLICY
+              value: {{ .Values.releasePolicy | toJson | quote }}
             {{- if .Values.config.searchTimeoutSeconds }}
             - name: VAST_SEARCH_TIMEOUT
               value: {{ .Values.config.searchTimeoutSeconds | quote }}

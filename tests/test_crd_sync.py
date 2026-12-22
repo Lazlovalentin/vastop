@@ -75,9 +75,9 @@ def test_group_child_spec_survives_pruning() -> None:
 
     pool = group.Pool([], ("hostId", "machineId"))
     surge_spec = group._surge_spec("g", {"maxSurge": 2}, pool)
+    spec = {"templateRef": {"name": "t", "version": "0.0.1"}, "apiKeySecretRef": {"name": "s"}}
     body = group._child_body(
-        "g", "uid", "g-0", "ns",
-        {"templateRef": {"name": "t"}, "apiKeySecretRef": {"name": "s"}},
-        "o", 7, surge_spec,
+        "g", "uid", "g-0", "ns", spec, "o", 7, surge_spec,
+        group.Revision.of(spec, {"fullName": "t-v0.0.1"}),
     )
     _assert_kept(_spec_schema("vastinstances"), body["spec"], "spec")

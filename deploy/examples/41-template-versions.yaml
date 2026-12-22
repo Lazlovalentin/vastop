@@ -1,0 +1,43 @@
+# Templates published by CI, named by version. The operator finds the private
+# Vast.ai template media-5090-v0.0.1 itself; there is no hash and no VastTemplate.
+# Needs the chart value releasePolicy (trusted creator, role media-5090).
+#
+# Update: change version. Rollback: set the old version again, nothing has to be
+# published. status.conditions TemplateResolved tells why a launch waits.
+apiVersion: vast.ai/v1alpha1
+kind: VastInstance
+metadata:
+  name: media-single
+  namespace: default
+spec:
+  templateRef:
+    name: media-5090
+    version: "0.0.1"
+  orderRef:
+    name: us-a100-reliable      # see 21
+  healthCheck:
+    port: 8080
+  updateStrategy:
+    type: BlueGreen
+  # Only keys and values the operator's policy lists for the role.
+  envOverrides:
+    NUM_MEDIA_WORKERS: "2"
+---
+apiVersion: vast.ai/v1alpha1
+kind: VastInstanceGroup
+metadata:
+  name: media-fleet
+  namespace: default
+spec:
+  replicas: 3
+  maxSurge: 1                   # replicas that are replaced at a time
+  templateRef:
+    name: media-5090
+    version: "0.0.1"
+  orderRef:
+    name: us-a100-reliable
+  instanceTemplate:
+    healthCheck:
+      port: 8080
+    updateStrategy:
+      type: BlueGreen

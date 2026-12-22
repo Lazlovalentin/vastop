@@ -65,6 +65,23 @@ kubectl apply -f deploy/crds/
 | `metrics.prometheusRule.severity` | `{}` | Severity per alert name. |
 | `createNamespace` | `false` | Prefer `--create-namespace`. |
 
+## Template versions
+
+`templateRef: {name, version}` needs `releasePolicy`. Without a trusted creator id
+and a role for the name nothing is launched.
+
+```yaml
+config:
+  templateMode: preserve       # the operator never writes templates
+releasePolicy:
+  creatorIds: {default: 12345} # `id` of the Vast.ai user that CI publishes with
+  accountEnv: [HF_TOKEN]
+  roles:
+    media-5090:
+      images: [registry.example.com/media-worker]
+      requiredAccountEnv: [HF_TOKEN]
+```
+
 ## Alerts
 
 With Prometheus Operator in the cluster:

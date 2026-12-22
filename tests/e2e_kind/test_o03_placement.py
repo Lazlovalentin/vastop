@@ -187,8 +187,8 @@ def test_group_blue_green_respects_max_surge(fake_operator: Cluster, fake: FakeA
     c.patch_spec("vasttemplates", "st", {"env": {"RELEASE": "v2"}})
 
     peak = 0
-    deadline = time.time() + 300
-    while time.time() < deadline:
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
         children = [c.status("vastinstances", f"sg-{i}") for i in range(3)]
         peak = max(peak, sum(1 for s in children if s.get("rolloverInstanceId")))
         if all(s.get("resolvedTemplate") == "st@2" for s in children):

@@ -7,11 +7,16 @@ test module's top-level ``from`` statement.
 
 from __future__ import annotations
 
+import os
 import sys
 import types
 from typing import Any
 
 import pytest
+
+# Read once at import. Most template tests cover the managing controller;
+# the default, preserve, has tests of its own.
+os.environ.setdefault("VAST_TEMPLATE_MODE", "manage")
 
 
 class StubVastAI:
@@ -83,6 +88,32 @@ sys.modules.pop("vastai_operator.vast_client", None)
 def stub_sdk() -> StubVastAI:
     """Return the StubVastAI class so tests can mutate canned responses if needed."""
     return StubVastAI()
+
+
+class EnvVarListing:
+    """VastEnvVars of the cluster, as the account env checks list them."""
+
+    def __init__(self) -> None:
+        self.items: list[dict[str, Any]] = []
+
+    def add(self, name: str, namespace: str = "default", **spec: Any) -> None:
+        self.items.append({
+            "metadata": {"name": name, "namespace": namespace, "uid": f"uid-{namespace}-{name}",
+                         "creationTimestamp": f"2026-01-01T00:00:{len(self.items):02}Z"},
+            "spec": spec,
+        })
+
+    def list_cluster_custom_object(self, **_: Any) -> dict[str, Any]:
+        return {"items": list(self.items)}
+
+
+@pytest.fixture(autouse=True)
+def env_vars(monkeypatch: pytest.MonkeyPatch) -> EnvVarListing:
+    from vastai_operator import account_env
+
+    listing = EnvVarListing()
+    monkeypatch.setattr(account_env, "_custom", lambda: listing)
+    return listing
 
 
 @pytest.fixture(autouse=True)

@@ -9,8 +9,8 @@ before a child launches a replacement it asks :func:`acquire` for a slot.
 Occupied slots are read from the siblings' ``status.rolloverInstanceId``.
 That status is written by kopf only after the handler returns, so a launch
 that just happened is not visible yet: an in-process claim covers that gap
-for ``CLAIM_TTL_SECONDS``; a claim is not released after a successful launch,
-it simply expires once the status shows the replacement. The operator runs
+until the child's next sync tick, which releases it, or at most for
+``CLAIM_TTL_SECONDS``. The operator runs
 one active replica (leadership.py), so in-process claims are enough; after a
 failover a launch that was cut off is still visible as the sibling's
 ``status.operation`` and counts as an occupied slot.
@@ -75,10 +75,15 @@ def acquire(
     namespace: str,
     name: str,
     *,
+    recreate: bool = False,
     now: Callable[[], float] = time.monotonic,
     list_siblings: Callable[[str, str], list[dict[str, Any]]] | None = None,
 ) -> tuple[bool, str]:
-    """Take a surge slot for child ``name``. Returns (granted, reason)."""
+    """Take a surge slot for child ``name``. Returns (granted, reason).
+
+    With ``recreate`` the child gives up its rental first, so siblings that do
+    not serve right now count too.
+    """
     cfg = SurgeConfig.from_spec(spec)
     if cfg is None or not name:
         return True, "not in a group"
@@ -90,7 +95,7 @@ def acquire(
         sname = sibling["metadata"]["name"]
         status = sibling.get("status") or {}
         renting = (status.get("operation") or {}).get("slot") == "replacement"
-        if status.get("rolloverInstanceId") or renting:
+        if status.get("rolloverInstanceId") or renting or (recreate and not serving(status)):
             busy.add(sname)
     busy.discard(name)
     if len(busy) >= cfg.max_surge:
@@ -99,6 +104,15 @@ def acquire(
     claims[name] = t
     _claims[key] = claims
     return True, "slot granted"
+
+
+def serving(status: dict[str, Any]) -> bool:
+    """Whether a child has a running worker that is not known to be unhealthy."""
+    return (
+        bool(status.get("instanceId"))
+        and status.get("phase") == "Running"
+        and status.get("workerHealthy") is not False
+    )
 
 
 def launching(status: dict[str, Any], field: str) -> Any:

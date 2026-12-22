@@ -10,6 +10,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from . import releases
 from .leadership import NotSentError
 from .operations import Journal, rental_record
 from .resolver import (
@@ -17,6 +18,7 @@ from .resolver import (
     TemplateSpec,
     fetch_order_candidates,
     fetch_template,
+    is_versioned,
     resolve_api_key,
 )
 from .template_policy import override_findings
@@ -67,6 +69,7 @@ async def launch_instance(
     exclude_offers: set[int] | frozenset[int] = frozenset(),
     avoid_offers: set[int] | frozenset[int] = frozenset(),
     exclude_hosts: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+    template: TemplateSpec | None = None,
 ) -> LaunchResult:
     """Resolve refs, pick the cheapest usable offer, create the Vast.ai instance.
 
@@ -78,16 +81,22 @@ async def launch_instance(
     once: after a 5xx or a timeout the rental may exist, and trying another
     offer could pay for two.
 
+    ``template`` is what :func:`releases.prepare` confirmed a moment ago.
+
     ``journal`` stores the intent before each create, so a launch whose
     result got lost is found again instead of being repeated.
 
     Caller is responsible for writing the returned IDs onto the owning
     VastInstance status (via kopf patch or CustomObjectsApi).
     """
-    template_ref = spec["templateRef"]
     order_ref = spec["orderRef"]
-
-    template = fetch_template(namespace, template_ref["name"])
+    if spec.get("onstartOverride") is not None and not is_versioned(spec):
+        raise LaunchError("onstartOverride needs templateRef.version")
+    if template is None and not is_versioned(spec):
+        template = fetch_template(namespace, spec["templateRef"]["name"])
+    client = VastClient(api_key=resolve_api_key(spec, namespace), owner_uid=journal.ref.uid)
+    if template is None:
+        template = await releases.resolve(client, spec, journal)
     refused = override_findings(dict(spec.get("envOverrides") or {}), template.policy)
     if refused:
         if template.policy.enforce:
@@ -100,8 +109,6 @@ async def launch_instance(
         exclude=set(exclude_offers), avoid=set(avoid_offers), exclude_hosts=set(exclude_hosts),
     )
 
-    api_key = resolve_api_key(spec, namespace)
-    client = VastClient(api_key=api_key, owner_uid=journal.ref.uid)
     await journal.open(client)
     refusals: list[str] = []
     for pick in candidates[:MAX_OFFER_ATTEMPTS]:
@@ -139,6 +146,11 @@ async def _create(
     client: VastClient, template: TemplateSpec, spec: dict[str, Any], pick: OrderPick,
     label: str,
 ) -> int:
+    env = _merge_env(template, spec)
+    if template.binding:
+        # Set by the operator only (manifests cannot use the prefix), new for
+        # every rental and therefore not part of the launch revision.
+        env["VASTOP_LAUNCH_ID"] = label.rsplit("/", 1)[-1]
     return await client.create_instance(
         offer_id=pick.offer_id,
         label=label,
@@ -148,7 +160,7 @@ async def _create(
         # image produces a broken docker reference on the host.
         image=template.image,
         disk_gb=template.disk_gb,
-        env=_merge_env(template, spec),
+        env=env,
         onstart=template.onstart,
         ssh_key=template.ssh_key,
         runtype=template.runtype,

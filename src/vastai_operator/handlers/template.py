@@ -12,6 +12,12 @@ Lifecycle:
   on_delete  → refuse while a VastInstance or any rental on the account still
                uses one of this resource's templates; then delete them all.
 
+In preserve mode (``CONFIG.preserve_templates``, the default) CI owns the
+templates and this controller only reads: a spec is matched with a template
+that already exists, retired versions stay, and a deleted VastTemplate keeps
+its finalizer until ``HANDOVER_ANNOTATION`` says that its templates have another
+owner.
+
 Vast.ai's PUT /template/ rejects callers whose id is not in ``creator_id``
 (the SDK never sets it), so a spec change always registers a new template.
 """
@@ -50,6 +56,7 @@ VERSION = CONFIG.api_version
 PLURAL = "vasttemplates"
 
 DEFAULT_RETAIN_PREVIOUS = 1
+HANDOVER_ANNOTATION = "vast.ai/templates-handed-over"
 
 
 def _client_for(spec: dict[str, Any], namespace: str) -> VastClient:
@@ -149,12 +156,19 @@ async def _register(
     name and the same normalized content. Returns (hash, id, adopted).
     """
     wanted = normalize_request(kwargs)
-    with contextlib.suppress(VastAPIError):
+    # A create goes ahead without the search; in preserve mode nothing follows.
+    ignored = () if CONFIG.preserve_templates else (VastAPIError,)
+    with contextlib.suppress(*ignored):
         for row in await client.find_templates(kwargs["name"]):
             if not drift(wanted, normalize_readback(row)) and row.get("hash_id"):
                 logger.info("Adopting existing Vast.ai template %s", row["hash_id"])
                 return str(row["hash_id"]), _int_or_none(row.get("id")), True
 
+    if CONFIG.preserve_templates:
+        raise kopf.PermanentError(
+            "no identical template on Vast.ai, and this operator does not register templates; "
+            "publish a version with CI and use templateRef.version"
+        )
     raw = await client.create_template(**kwargs)
     hash_id, template_id = _extract_hash(raw)
     if not hash_id:
@@ -244,6 +258,10 @@ async def _register_and_verify(
         patch.status["phase"] = "Failed"
         patch.status["message"] = str(exc)
         raise kopf.TemporaryError(str(exc), delay=60) from exc
+    except kopf.PermanentError as exc:
+        patch.status["phase"] = "Failed"
+        patch.status["message"] = str(exc)
+        raise
     _write_registered(
         patch, hash_id=hash_id, template_id=template_id, kwargs=kwargs,
         generation=int(meta.get("generation", 1)), differences=differences, adopted=adopted,
@@ -377,7 +395,11 @@ def _instance_refs(namespace: str, name: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = listing.get("items", [])
     except k8s_client.ApiException as exc:
         raise kopf.TemporaryError(f"Cannot list VastInstances: {exc}", delay=30) from exc
-    return [i for i in items if ((i.get("spec") or {}).get("templateRef") or {}).get("name") == name]
+    return [
+        i for i in items
+        if (ref := (i.get("spec") or {}).get("templateRef") or {}).get("name") == name
+        and "version" not in ref
+    ]
 
 
 def _generations_in_use(instances: list[dict[str, Any]], name: str) -> set[int]:
@@ -430,7 +452,7 @@ async def _prune_previous(
         patch.status["previousTemplates"] = previous
     keep = int(spec.get("retainPrevious", DEFAULT_RETAIN_PREVIOUS))
     candidates = previous[keep:]
-    if not candidates:
+    if not candidates or CONFIG.preserve_templates:
         return
     try:
         refs = _instance_refs(namespace, name)
@@ -460,6 +482,7 @@ async def _prune_previous(
 async def on_delete(
     spec: dict[str, Any],
     status: dict[str, Any],
+    meta: dict[str, Any],
     namespace: str,
     name: str,
     logger: logging.Logger,
@@ -478,6 +501,15 @@ async def on_delete(
             f"VastTemplate {name} is still referenced by VastInstance(s) {sorted(users)}",
             delay=30,
         )
+    if CONFIG.preserve_templates:
+        if (meta.get("annotations") or {}).get(HANDOVER_ANNOTATION) != "true":
+            raise kopf.TemporaryError(
+                f"VastTemplate {name} is kept: this operator does not delete templates. Annotate "
+                f"it with {HANDOVER_ANNOTATION}=true once its templates have another owner",
+                delay=60,
+            )
+        logger.info("Templates of %s stay on Vast.ai", name)
+        return
     client = _client_for(spec, namespace)
     try:
         rented = await _hashes_rented(client)

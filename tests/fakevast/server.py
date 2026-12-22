@@ -47,6 +47,14 @@ class Faults:
     destroy_status: list[int] = field(default_factory=list)
     show_status: list[int] = field(default_factory=list)
     template_create_status: list[int] = field(default_factory=list)
+    # template search: answer with this status; hold the answer; split it into
+    # pages; return rows although name and creator_id do not match.
+    template_search_status: list[int] = field(default_factory=list)
+    template_search_delay_seconds: float = 0.0
+    template_page_size: int = 0
+    secrets_status: list[int] = field(default_factory=list)
+    template_search_ignores_filters: bool = False
+    retry_after: str | None = None  # header of every injected 429
     # new instances: seconds in "loading" before "running", and whether
     # their worker answers the health probe.
     boot_seconds: float = 2.0
@@ -183,6 +191,7 @@ class FakeVast:
                 "onstart": body.get("onstart") or body.get("onstart_cmd"),
                 "template_hash_id": (template or {}).get("hash_id"),
                 "template_id": (template or {}).get("id"),
+                "image_args": body.get("args") or [],
                 "extra_env": [[k, v] for k, v in env.items()] if isinstance(env, dict) else [],
                 "geolocation": offer["geolocation"],
                 "gpu_name": offer["gpu_name"],
@@ -309,6 +318,41 @@ class FakeVast:
         with self.lock:
             return [dict(t) for t in self.templates.values() if _matches(t, query)]
 
+    def add_template(self, **fields: Any) -> dict[str, Any]:
+        """A template somebody else (CI, a person) registered; full readback row."""
+        with self.lock:
+            tid = self._next_template
+            self._next_template += 1
+            row = {
+                "id": tid, "hash_id": hashlib.md5(str(tid).encode()).hexdigest(),
+                "creator_id": 1, "private": True, "runtype": "ssh", "env": "", "onstart": None,
+                "recommended_disk_space": 16.0, "docker_login_repo": None, "args_str": None,
+                "command": None, "vm": False, "volume_info": None, "extra_filters": "{}",
+            } | fields
+            self.templates[row["id"]] = row
+            return row
+
+    def search_templates(self, query: dict[str, Any], after: str | None) -> tuple[int, Any]:
+        """GET /template/. Seen live 2026-12-22: no result is success=false."""
+        with self.lock:
+            faults = self.faults
+            if faults.template_search_status:
+                code = faults.template_search_status.pop(0)
+                return code, {"success": False, "msg": f"fault {code}"}
+            delay = faults.template_search_delay_seconds
+            rows = self.find_templates({} if faults.template_search_ignores_filters else query)
+        if delay:
+            time.sleep(delay)
+        if not rows:
+            return 200, {"success": False, "msg": "No templates found"}
+        start, token = int(after or 0), None
+        if faults.template_page_size:
+            end = start + faults.template_page_size
+            token = str(end) if end < len(rows) else None
+            rows = rows[start:end]
+        answer = {"success": True, "templates_found": len(rows), "templates": rows}
+        return 200, answer | ({"next_token": token} if token else {})
+
     def delete_template(self, body: dict[str, Any]) -> int:
         with self.lock:
             tid = body.get("template_id")
@@ -322,10 +366,13 @@ class FakeVast:
             del self.templates[int(tid)]
             return 200
 
-    def record(self, method: str, path: str, body: Any, caller: str) -> None:
+    def record(
+        self, method: str, path: str, query: dict[str, str], body: Any, caller: str
+    ) -> None:
         with self.lock:
             self.calls.append(
-                {"t": time.time(), "method": method, "path": path, "body": body, "caller": caller}
+                {"t": time.time(), "method": method, "path": path, "query": query, "body": body,
+                 "caller": caller}
             )
 
     def snapshot(self) -> dict[str, Any]:
@@ -422,6 +469,8 @@ def make_handler(fake: FakeVast) -> type[BaseHTTPRequestHandler]:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if code == 429 and fake.faults.retry_after:
+                self.send_header("Retry-After", fake.faults.retry_after)
             self.end_headers()
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(data)
@@ -436,7 +485,7 @@ def make_handler(fake: FakeVast) -> type[BaseHTTPRequestHandler]:
                     self._send(401, {"success": False, "msg": "no api key"})
                     return
                 # The (dummy) API key tells operator processes apart in HA tests.
-                fake.record(method, path, body, self.headers["Authorization"][7:])
+                fake.record(method, path, query, body, self.headers["Authorization"][7:])
             try:
                 code, payload = dispatch(fake, method, path, query, body)
             except Exception as exc:  # surfaced to the client, never crash the server
@@ -501,7 +550,7 @@ def dispatch(
         if method == "GET":
             raw = query.get("select_filters")
             filters = json.loads(raw) if raw else {}
-            return 200, {"templates": fake.find_templates(filters)}
+            return fake.search_templates(filters, query.get("after_token"))
         if method == "DELETE":
             code = fake.delete_template(body)
             return code, {"success": code == 200}
@@ -516,7 +565,9 @@ def _secrets(fake: FakeVast, method: str, body: dict[str, Any]) -> tuple[int, An
     with fake.lock:
         key = body.get("key")
         if method == "GET":
-            return 200, {"secrets": {k: "*****" for k in fake.secrets}}
+            if fake.faults.secrets_status:
+                return fake.faults.secrets_status.pop(0), {"success": False, "msg": "fault"}
+            return 200, {"success": True, "secrets": {k: "*****" for k in fake.secrets}}
         if method == "POST":
             if key in fake.secrets:
                 return 400, {"success": False, "msg": "exists"}

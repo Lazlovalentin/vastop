@@ -62,12 +62,13 @@ class LaunchRefused(kopf.TemporaryError):
 
 @dataclass(frozen=True)
 class Ref:
-    """Identity of one VastInstance. The UID tells a recreated object of the
-    same name apart from the one that rented the machine."""
+    """Identity of one VastInstance (or VastInstanceGroup). The UID tells a
+    recreated object of the same name apart from the one that rented the machine."""
 
     namespace: str
     name: str
     uid: str
+    plural: str = CONFIG.kind_plural
 
 
 def ever_launched(status: dict[str, Any]) -> bool:
@@ -92,7 +93,7 @@ def _target(ref: Ref) -> dict[str, Any]:
         "group": CONFIG.api_group,
         "version": CONFIG.api_version,
         "namespace": ref.namespace,
-        "plural": CONFIG.kind_plural,
+        "plural": ref.plural,
         "name": ref.name,
     }
 
@@ -163,6 +164,11 @@ async def _write_status(
     return str(cast(dict[str, Any], obj)["metadata"]["resourceVersion"])
 
 
+async def store(ref: Ref, fields: dict[str, Any]) -> None:
+    """Write status fields now, not with the handler's result."""
+    await _write_status(ref, fields, None)
+
+
 def rental_record(template: TemplateSpec, pick: OrderPick) -> dict[str, Any]:
     return {
         "offerId": pick.offer_id,
@@ -170,6 +176,9 @@ def rental_record(template: TemplateSpec, pick: OrderPick) -> dict[str, Any]:
         "machineId": pick.machine_id,
         "resolvedTemplate": template.resolved_marker,
         "resolvedTemplateHash": template.template_hash_id,
+        "templateBinding": template.binding,
+        "launchRequest": template.launch_request,
+        "launchRevision": template.launch_revision,
         "resolvedOrder": pick.resolved_marker,
     }
 
@@ -206,6 +215,11 @@ def replacement_status(
         "rolloverRequireHealthy": require_healthy,
         "operation": None,
     }
+
+
+def wrong_template(binding: dict[str, Any] | None, rented_hash: Any) -> bool:
+    """Whether a rental reports another template than the version it is for."""
+    return bool(binding and rented_hash and rented_hash != binding["hashId"])
 
 
 def _adopted_status(operation: dict[str, Any], instance_id: int) -> dict[str, Any]:
@@ -296,13 +310,24 @@ class Journal:
         }
         for _ in range(_WRITE_ATTEMPTS):
             version = await _write_status(
-                self.ref, {"operation": operation, "launchAttempted": True}, self._version
+                self.ref,
+                {"operation": operation, "launchAttempted": True, **self._pins(rental)},
+                self._version,
             )
             if version is not None:
                 self._version = version
                 return str(operation["label"])
             await self._check_live()  # somebody wrote in between: still allowed?
         raise LaunchRefused("VastInstance keeps changing; launch postponed", delay=15)
+
+    def _pins(self, rental: dict[str, Any]) -> dict[str, Any]:
+        """The binding to launch from, kept also when this launch fails, and the
+        one it replaces."""
+        binding, active = rental.get("templateBinding"), self.seen.get("templateBinding")
+        pins = {"candidateTemplateBinding": binding} if binding else {}
+        if active and active != binding:
+            pins["previousTemplateBinding"] = active
+        return pins
 
     async def rejected(self) -> None:
         """Vast.ai refused the create, so nothing was rented."""
@@ -331,6 +356,9 @@ async def settle(client: VastClient, ref: Ref) -> dict[str, Any] | None:
         expected = operation["rental"].get("machineId")
         actual = rows[0].get("machine_id")
         if expected and actual and int(expected) != int(actual):
+            raise OperationBlocked(blocked_message([int(rows[0]["id"])]), delay=60)
+        if wrong_template(operation["rental"].get("templateBinding"),
+                          rows[0].get("template_hash_id")):
             raise OperationBlocked(blocked_message([int(rows[0]["id"])]), delay=60)
         return _adopted_status(operation, int(rows[0]["id"]))
 

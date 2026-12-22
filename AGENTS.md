@@ -355,6 +355,27 @@ required before changing behavior:
     `replacement_status` build the status for the handler, VastAlert and
     adoption alike. `labels.py` holds the rental label format.
 
+5m. **`releases.py`**, **`template_release.py`**, **`release_policy.py`** —
+    `templateRef.version`. `releases.resolve` searches Vast.ai for the exact
+    `<name>-v<version>` of the trusted creator, validates it, checks the
+    overrides and the account env, and returns a `TemplateSpec` with `binding`,
+    `launch_request` (digest of the manifest, compared on every tick) and
+    `launch_revision` (digest of the effective launch). Failures raise
+    `TemplateUnresolved`, a condition reason and a backoff kept in
+    `status.templateLookup`. `releases.prepare` runs before every destroy.
+    `template_release.py` is the contract shared with CI: the same file is in
+    the repository that publishes the templates; change both, and
+    `tests/fixtures/template_releases.json`. The policy comes from
+    `VAST_RELEASE_POLICY` (chart `releasePolicy`), never from a manifest.
+
+5n. **`account_env.py`** — which account-level env vars exist and which
+    VastEnvVar owns a name. `releases.resolve` refuses a launch on a name the
+    policy does not allow; `handlers/envvar.py` lets only the oldest owner write.
+
+5o. **`rollout.py`** — `Revision` decides which children of a group get the
+    changed spec now. It has no state of its own: everything is read from the
+    children. The last applied spec is the annotation `vast.ai/group-applied-spec`.
+
 5h. **`placement.py`** — kopf-free region/country/subdivision rules for
     `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`
     returns accepted (best-first), rejection counts and the region used.
@@ -396,7 +417,8 @@ required before changing behavior:
 
 6. **`config.py`** — `CONFIG` (an `OperatorConfig`) is the single source of
    runtime knobs. Reads `VAST_SYNC_INTERVAL`, `VAST_SEARCH_TIMEOUT`,
-   `VAST_ORDER_REFRESH`, `VAST_HEALTH_PROBE_INTERVAL` from env. Don't add
+   `VAST_ORDER_REFRESH`, `VAST_HEALTH_PROBE_INTERVAL`, `VAST_TEMPLATE_MODE`,
+   `VAST_RELEASE_POLICY` from env. Don't add
    ad-hoc env reads elsewhere.
 
 7. **`deploy/crds/*.yaml`** — schemas. Any new spec field must be added to
@@ -496,6 +518,9 @@ and is set directly by the handler.
   machine, BlueGreen template change, destroys only what it created and
   asserts pre-existing rentals are untouched). Rebuild + `kind load` the
   images before running.
+- `tests/e2e_kind/test_ci06_migration.py` moves VastTemplate references to
+  versions the way production will; `test_ci08_account_env.py` covers inherited
+  account env; `test_real_vast_versions.py` is the paid real Vast.ai check.
 - `tests/e2e_kind/test_alertmanager.py` installs kube-prometheus-stack and a
   webhook receiver: alerts must arrive and resolve. Use a kind cluster of its
   own. `tests/test_prometheus_rules.py` renders the chart and runs `promtool`
@@ -506,6 +531,17 @@ and is set directly by the handler.
 
 ## Things that will bite you
 
+- **Templates are read-only by default** (`VAST_TEMPLATE_MODE=preserve`). The
+  template write methods of `VastClient` refuse in that mode. `tests/conftest.py`
+  sets `manage` for the old tests; processes started by a test need it in their
+  own env (`tests/e2e_kind/test_o04_ha.py`).
+- **A versioned ref never falls back to a VastTemplate**, and a lookup failure
+  never destroys a rental. `templateRef` changes are compared by
+  `launchRequest`, not by the marker in `resolvedTemplate`.
+- **The SDK turns `extra_env` into a dict**; the raw API returns a list of pairs.
+- **Do not run two test suites at once**: they exhaust the local ports
+  (`Errno 49`), and the local operators of `test_o04_ha.py` run from the
+  checkout, so do not edit `src` meanwhile.
 - **Every create goes through a `Journal`, every destroy through a client with
   `owner_uid`.** `launch_instance` requires `journal`; `VastClient` without
   `owner_uid` refuses `destroy_instance`. New Vast.ai writes must use

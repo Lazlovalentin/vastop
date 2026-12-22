@@ -242,6 +242,7 @@ async def test_template_on_delete_uses_template_id(monkeypatch: pytest.MonkeyPat
     await template.on_delete(
         spec={"image": "x"},
         status={"vastTemplateHash": "abc123", "vastTemplateId": 4242},
+        meta={},
         namespace="default",
         name="my-tmpl",
         logger=logging.getLogger("test"),

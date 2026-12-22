@@ -8,6 +8,7 @@ T02: a changed image is a new template; drift on Vast.ai stops the rollout;
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Any
 
@@ -15,6 +16,7 @@ import kopf
 import pytest
 
 from tests.template_fakes import FakeInstances, FakeTemplateClient, instance
+from vastai_operator import vast_client
 from vastai_operator.config import CONFIG
 from vastai_operator.handlers import template
 from vastai_operator.vast_client import VastAPIError
@@ -249,7 +251,7 @@ async def test_retain_previous_zero_deletes_unused_old_at_once(fake: FakeTemplat
 
 
 async def _delete(status: dict[str, Any]) -> None:
-    await template.on_delete(spec=SPEC, status=status, namespace="ns", name="w", logger=log)
+    await template.on_delete(spec=SPEC, status=status, meta={}, namespace="ns", name="w", logger=log)
 
 
 async def test_delete_refused_while_an_instance_references_it(
@@ -532,3 +534,119 @@ async def test_template_with_inherited_account_env_becomes_invalid_then_recovers
     fake.account_env = {}
     patch = await _tick(status | patch.status | {"lastVerifyTime": None}, spec)
     assert patch.status["phase"] == "Ready"
+
+
+# ---------- preserve mode: CI owns the templates ----------
+
+
+@pytest.fixture
+def preserve(fake: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch) -> FakeTemplateClient:
+    config = dataclasses.replace(template.CONFIG, preserve_templates=True)
+    monkeypatch.setattr(template, "CONFIG", config)
+    return fake
+
+
+async def _registered(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Status of a template an earlier, managing operator registered."""
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            template, "CONFIG", dataclasses.replace(template.CONFIG, preserve_templates=False)
+        )
+        return dict((await _create()).status)
+
+
+async def test_preserve_does_not_register(preserve: FakeTemplateClient) -> None:
+    patch = _Patch()
+    with pytest.raises(kopf.PermanentError, match="does not register"):
+        await template.on_create(
+            spec=SPEC, meta={"generation": 1}, patch=patch, namespace="ns", name="w", logger=log
+        )
+    assert patch.status["phase"] == "Failed"
+    assert preserve.creates == []
+
+
+async def test_preserve_adopts_an_identical_template(
+    preserve: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = await _registered(monkeypatch)
+    after = (await _create()).status
+    assert after["vastTemplateHash"] == before["vastTemplateHash"]
+    assert after["phase"] == "Ready"
+    assert len(preserve.creates) == 1
+
+
+async def test_preserve_waits_when_the_search_fails(
+    preserve: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _down(name: str) -> list[dict[str, Any]]:
+        raise VastAPIError("search_templates failed: 503")
+
+    monkeypatch.setattr(preserve, "find_templates", _down)
+    with pytest.raises(kopf.TemporaryError, match="503"):
+        await _create()
+    assert preserve.creates == []
+
+
+async def test_preserve_keeps_the_registered_template_on_an_edit(
+    preserve: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = await _registered(monkeypatch)
+    with pytest.raises(kopf.PermanentError):
+        await _update(status, SPEC | {"image": "reg.example.com/worker:v2"}, 2)
+    assert list(preserve.templates) == [status["vastTemplateHash"]]
+    reverted = await _update(status, SPEC, 3)
+    assert reverted.status["phase"] == "Ready"
+    assert len(preserve.creates) == 1
+
+
+async def test_preserve_reports_drift_and_prunes_nothing(
+    preserve: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = [{"hash": f"old-{i}", "id": i, "generation": 0} for i in range(4)]
+    status = await _registered(monkeypatch) | {"lastVerifyTime": None, "previousTemplates": old}
+    preserve.templates[status["vastTemplateHash"]]["image"] = "something/else:v9"
+    patch = await _tick(status)
+    assert patch.status["phase"] == "Drifted"
+    assert len(preserve.creates) == 1
+    assert preserve.deletes == []
+
+
+async def test_preserve_holds_the_finalizer_until_the_handover(
+    preserve: FakeTemplateClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = await _registered(monkeypatch)
+
+    async def _finalize(marks: dict[str, str] | None) -> None:
+        await template.on_delete(
+            spec=SPEC, status=status, meta={"annotations": marks},
+            namespace="ns", name="w", logger=log,
+        )
+
+    for missing in (None, {template.HANDOVER_ANNOTATION: "false"}):
+        with pytest.raises(kopf.TemporaryError, match="is kept"):
+            await _finalize(missing)
+    handed_over = {template.HANDOVER_ANNOTATION: "true"}
+    _instances(monkeypatch, instance("worker-0", "w"))
+    with pytest.raises(kopf.TemporaryError, match="worker-0"):
+        await _finalize(handed_over)
+    versioned = instance("worker-0", "w")
+    versioned["spec"]["templateRef"]["version"] = "0.0.1"
+    _instances(monkeypatch, versioned)
+    await _finalize(handed_over)
+    assert preserve.deletes == []
+
+
+async def test_client_refuses_template_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = dataclasses.replace(vast_client.CONFIG, preserve_templates=True)
+    monkeypatch.setattr(vast_client, "CONFIG", config)
+    client = vast_client.VastClient(api_key="k")
+    content = {"name": "n", "image": "i", "runtype": "ssh", "disk_gb": 1, "env": None,
+               "ports": None, "onstart": None, "description": None, "private": True,
+               "image_login": None}
+    for write in (
+        client.create_template(**content),
+        client.update_template(hash_id="h", **content),
+        client.delete_template(hash_id="h"),
+    ):
+        with pytest.raises(vast_client.TemplateWritesDisabledError):
+            await write

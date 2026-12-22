@@ -63,6 +63,40 @@ class FakeK8s:
         obj["metadata"]["resourceVersion"] = str(int(obj["metadata"]["resourceVersion"]) + 1)
         return copy.deepcopy(obj)
 
+    def list_namespaced_custom_object(
+        self, *, group: str, version: str, namespace: str, plural: str, label_selector: str
+    ) -> dict[str, Any]:
+        key, _, value = label_selector.partition("=")
+        return {"items": [
+            copy.deepcopy(obj) for (kind, _), obj in self.objects.items()
+            if kind == plural and (obj["metadata"].get("labels") or {}).get(key) == value
+        ]}
+
+    def create_namespaced_custom_object(
+        self, *, group: str, version: str, namespace: str, plural: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        name = body["metadata"]["name"]
+        if (plural, name) in self.objects:
+            raise ApiException(status=409)
+        new = copy.deepcopy(body)
+        return self.add(plural, name, metadata=new["metadata"], spec=new["spec"])
+
+    def patch_namespaced_custom_object(
+        self, *, group: str, version: str, namespace: str, plural: str, name: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        obj = self.objects.get((plural, name))
+        if obj is None:
+            raise ApiException(status=404)
+        merge(obj, copy.deepcopy(body))
+        return copy.deepcopy(obj)
+
+    def delete_namespaced_custom_object(
+        self, *, group: str, version: str, namespace: str, plural: str, name: str
+    ) -> None:
+        if self.objects.pop((plural, name), None) is None:
+            raise ApiException(status=404)
+
 
 class OpenJournal(Journal):
     """A journal that always allows the launch and remembers what it was told."""

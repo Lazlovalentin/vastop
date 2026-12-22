@@ -28,10 +28,12 @@ import base64
 import datetime as dt
 import hashlib
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 import kopf
 
+from .. import account_env
 from ..config import CONFIG
 from ..resolver import read_secret_value, resolve_api_key
 from ..vast_client import VastAPIError, VastClient
@@ -135,6 +137,41 @@ def _owned_keys(key: str, chunk_count: int) -> list[str]:
     return _chunk_keys(key, chunk_count) if chunk_count else [key]
 
 
+async def _other_owner(
+    spec: dict[str, Any], namespace: str, name: str, keys: Iterable[str]
+) -> str | None:
+    """The VastEnvVar that already writes one of ``keys``. Two of them would
+    overwrite each other's value, and deleting one would remove the other's."""
+    api_key = resolve_api_key(spec, namespace)
+    for key in keys:
+        try:
+            owners = await account_env.owners(key, api_key)
+        except VastAPIError as exc:
+            raise kopf.TemporaryError(str(exc), delay=30) from exc
+        if owners and owners[0] != f"{namespace}/{name}":
+            return owners[0]
+    return None
+
+
+async def _shared(spec: dict[str, Any], namespace: str, name: str, key: str) -> bool:
+    """Whether another VastEnvVar needs the entry after this one is deleted."""
+    try:
+        owners = await account_env.owners(key, resolve_api_key(spec, namespace))
+    except VastAPIError as exc:
+        raise kopf.TemporaryError(str(exc), delay=30) from exc
+    return any(owner != f"{namespace}/{name}" for owner in owners)
+
+
+async def _claim(
+    spec: dict[str, Any], namespace: str, name: str, keys: Iterable[str], patch: kopf.Patch
+) -> None:
+    owner = await _other_owner(spec, namespace, name, keys)
+    if owner:
+        patch.status["phase"] = "Failed"
+        patch.status["message"] = f"the Vast.ai env var belongs to VastEnvVar {owner}"
+        raise kopf.TemporaryError(patch.status["message"], delay=60)
+
+
 def _value_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -156,6 +193,7 @@ async def on_create(
     value = _resolve_value(spec, namespace)
     client = _client_for(spec, namespace)
     patch.status["phase"] = "Pending"
+    await _claim(spec, namespace, name, entries, patch)
     try:
         for entry_key, entry_value in entries.items():
             await client.create_env_var(entry_key, entry_value)
@@ -193,6 +231,7 @@ async def on_update(
     value = _resolve_value(spec, namespace)
     new_hash = _value_hash(value)
     client = _client_for(spec, namespace)
+    await _claim(spec, namespace, name, entries, patch)
 
     # Entries the previous sync left on the account that this one no longer
     # owns: a rename, a switch in or out of chunking, or a value that now needs
@@ -260,7 +299,10 @@ async def on_delete(
     client = _client_for(spec, namespace)
     recorded = status.get("vastKey")
     key = recorded or _env_key(spec, name)
-    keys = _owned_keys(key, int(status.get("chunkCount") or 0))
+    keys = [
+        entry_key for entry_key in _owned_keys(key, int(status.get("chunkCount") or 0))
+        if not await _shared(spec, namespace, name, entry_key)
+    ]
 
     if recorded:
         for entry_key in keys:
@@ -305,6 +347,7 @@ async def reconcile(
     value = _resolve_value(spec, namespace)
     desired_hash = _value_hash(value)
     client = _client_for(spec, namespace)
+    await _claim(spec, namespace, name, entries, patch)
 
     try:
         existing = await client.list_env_vars()

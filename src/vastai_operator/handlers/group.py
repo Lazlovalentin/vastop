@@ -8,7 +8,8 @@ someone else) before it launches is reassigned to the next free offer, which
 also defuses the single-instance "bad offer trap".
 
 All lifecycle (launch, health, rollover, recreate, delete) stays in the
-VastInstance controller; this module only manages the set + offer assignment.
+VastInstance controller; this module only manages the set, the offer
+assignment and which child gets a changed spec when (rollout.py).
 Deleting the group garbage-collects the children, whose finalizers destroy the
 Vast.ai rentals.
 """
@@ -23,9 +24,15 @@ from typing import Any, cast
 import kopf
 from kubernetes import client as k8s_client
 
+from .. import operations, releases
 from ..config import CONFIG
+from ..operations import Journal, Ref
 from ..placement import Placement, spread_key
+from ..releases import TemplateUnresolved, launch_request
+from ..resolver import is_versioned, resolve_api_key
+from ..rollout import APPLIED, RESERVED, Revision
 from ..surge import RENTED_FIELDS, launching
+from ..vast_client import VastClient
 
 GROUP = CONFIG.api_group
 VERSION = CONFIG.api_version
@@ -55,11 +62,9 @@ def _child_body(
     order_name: str,
     offer_id: int,
     surge_spec: dict[str, Any],
+    revision: Revision,
 ) -> dict[str, Any]:
-    # instanceTemplate carries arbitrary VastInstance spec fields; the refs and
-    # the pinned offer are injected here and win over anything in the template.
-    child_spec: dict[str, Any] = dict(spec.get("instanceTemplate") or {})
-    child_spec["templateRef"] = spec["templateRef"]
+    child_spec: dict[str, Any] = dict(revision.spec)
     child_spec["orderRef"] = {"name": order_name, "offerId": int(offer_id)}
     child_spec["surge"] = surge_spec
     if spec.get("apiKeySecretRef"):
@@ -71,6 +76,7 @@ def _child_body(
             "name": child,
             "namespace": namespace,
             "labels": {LABEL: group},
+            "annotations": {APPLIED: revision.applied},
             "ownerReferences": [
                 {
                     "apiVersion": f"{GROUP}/{VERSION}",
@@ -176,6 +182,32 @@ async def on_create(patch: kopf.Patch, **_: Any) -> None:
     patch.status["message"] = "Initializing replica set"
 
 
+async def _pin_template(spec: dict[str, Any], ref: Ref) -> dict[str, Any] | None:
+    """The one template all children of this revision must get.
+
+    Stored before any child hears of the revision, so that a child created
+    later -- also by a restarted operator -- is held to the same template.
+    None for a VastTemplate and for ObserveOnly, which launches nothing.
+    """
+    wanted = Revision.of(spec).spec
+    if not is_versioned(wanted) or operations.observe_only(wanted):
+        return None
+    status = (await operations.read_live(ref)).get("status") or {}
+    current: dict[str, Any] | None = status.get("templateBinding")
+    request = launch_request(wanted)
+    if current and status.get("launchRequest") == request:
+        return current
+    if spec.get("apiKeySecretRef"):
+        wanted = {**wanted, "apiKeySecretRef": spec["apiKeySecretRef"]}
+    client = VastClient(api_key=resolve_api_key(wanted, ref.namespace))
+    template = await releases.resolve(client, wanted, Journal(ref, operations.SERVING, status))
+    fields: dict[str, Any] = {"templateBinding": template.binding, "launchRequest": request}
+    if current and current != template.binding:
+        fields["previousTemplateBinding"] = current
+    await operations.store(ref, fields)
+    return template.binding
+
+
 @kopf.timer(GROUP, VERSION, PLURAL, interval=CONFIG.sync_interval_seconds, idle=5)
 async def reconcile(
     spec: dict[str, Any],
@@ -193,6 +225,14 @@ async def reconcile(
         patch.status["message"] = "spec.orderRef.name is required"
         return
 
+    nested = sorted(RESERVED & set(spec.get("instanceTemplate") or {}))
+    if nested:
+        patch.status["phase"] = "Failed"
+        patch.status["message"] = (
+            f"spec.instanceTemplate must not set {', '.join(nested)}; nothing is changed until then"
+        )
+        return
+
     pool = _order_pool(namespace, order_name)
     if pool is None:
         patch.status["phase"] = "Degraded"
@@ -204,6 +244,19 @@ async def reconcile(
     children = _scale_down(namespace, name, children, desired, logger)
     surge_spec = _surge_spec(name, spec, pool)
     _sync_surge(namespace, children, surge_spec, logger)
+    try:
+        revision = Revision.of(spec, await _pin_template(spec, Ref(namespace, name, uid, PLURAL)))
+    except TemplateUnresolved as exc:
+        logger.warning("Children stay as they are: %s", exc)
+        unconfirmed = Revision.of(spec)
+        _write_status(patch, desired, desired, children, 0, unconfirmed)
+        if patch.status["phase"] == "Ready":
+            patch.status["phase"] = "Updating"
+        patch.status["message"] = str(exc)
+        return
+    for cname, change in revision.next_changes(children, surge_spec["maxSurge"]):
+        _patch_child(namespace, cname, change, logger)
+        logger.info("Child %s gets the current spec of the group", cname)
 
     # 2. Free pool = advertised offers not pinned by a surviving child and,
     #    with spreadBy, not on a machine/host a surviving child occupies.
@@ -221,14 +274,15 @@ async def reconcile(
             if not free:
                 continue  # not enough distinct offers -> Degraded below
             _create_child(
-                namespace, name, uid, cname, spec, order_name, free.take(), surge_spec, logger
+                namespace, name, uid, cname, spec, order_name, free.take(), surge_spec, logger,
+                revision,
             )
             created += 1
             continue
         if free and _needs_offer(child, pool_ids):
             _patch_child_offer(namespace, cname, free.take(), logger)
 
-    _write_status(patch, desired, free.placeable, children, created)
+    _write_status(patch, desired, free.placeable, children, created, revision)
 
 
 def _scale_down(
@@ -333,6 +387,7 @@ def _write_status(
     placeable: int,
     children: dict[str, dict[str, Any]],
     created: int,
+    revision: Revision,
 ) -> None:
     ready = sum(
         1
@@ -341,6 +396,8 @@ def _write_status(
     )
     patch.status["replicas"] = desired
     patch.status["readyReplicas"] = ready
+    waiting = revision.outdated(children)
+    patch.status["updatedReplicas"] = len(children) - len(waiting)
     patch.status["instances"] = [
         {
             "name": c["metadata"]["name"],
@@ -351,7 +408,13 @@ def _write_status(
         for c in sorted(children.values(), key=lambda c: c["metadata"]["name"])
     ]
     patch.status["lastSyncTime"] = _now()
-    if ready >= desired:
+    if ready >= desired and waiting and revision.replaces_rentals:
+        patch.status["phase"] = "Updating"
+        patch.status["message"] = (
+            f"{len(children) - len(waiting)}/{desired} replicas updated; "
+            f"{revision.describe(children)}"
+        )
+    elif ready >= desired:
         patch.status["phase"] = "Ready"
         patch.status["message"] = f"{ready}/{desired} replicas running"
     elif placeable < desired:
@@ -376,8 +439,11 @@ def _create_child(
     offer_id: int,
     surge_spec: dict[str, Any],
     logger: logging.Logger,
+    revision: Revision,
 ) -> None:
-    body = _child_body(group, uid, child, namespace, spec, order_name, offer_id, surge_spec)
+    body = _child_body(
+        group, uid, child, namespace, spec, order_name, offer_id, surge_spec, revision
+    )
     try:
         _custom().create_namespaced_custom_object(
             group=GROUP,
@@ -403,6 +469,12 @@ def _patch_child_offer(
 def _patch_child_spec(
     namespace: str, child: str, spec_patch: dict[str, Any], logger: logging.Logger
 ) -> None:
+    _patch_child(namespace, child, {"spec": spec_patch}, logger)
+
+
+def _patch_child(
+    namespace: str, child: str, body: dict[str, Any], logger: logging.Logger
+) -> None:
     try:
         _custom().patch_namespaced_custom_object(
             group=GROUP,
@@ -410,7 +482,7 @@ def _patch_child_spec(
             namespace=namespace,
             plural=CHILD_PLURAL,
             name=child,
-            body={"spec": spec_patch},
+            body=body,
         )
     except k8s_client.ApiException as exc:
         logger.warning("Patch child %s failed: %s", child, exc)

@@ -13,7 +13,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 try:
@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover - fallback to deprecated package name
     from vastai_sdk import VastAI  # type: ignore[import-not-found,no-redef]
 
 from . import leadership
+from .config import CONFIG
 from .labels import owner_uid
 from .leadership import NotLeaderError, NotSentError
 
@@ -43,6 +44,12 @@ def redact(text: str) -> str:
     return _API_KEY_RE.sub(r"\1<redacted>", text)
 
 
+# Vast.ai cuts a template search at this many rows and does not say so.
+TEMPLATE_SEARCH_LIMIT = 2048
+_MAX_TEMPLATE_PAGES = 20
+# The whole answer to a template search without a result (HTTP 200).
+_NO_TEMPLATES = {"success": False, "msg": "No templates found"}
+
 # Offers fetched per search; placement filters them client-side.
 SEARCH_LIMIT = 500
 
@@ -54,9 +61,12 @@ class VastAPIError(RuntimeError):
     interpolating an SDK exception.
     """
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str, status_code: int | None = None, retry_after: float | None = None
+    ) -> None:
         super().__init__(redact(message))
         self.status_code = status_code
+        self.retry_after = retry_after
 
     @property
     def rejected(self) -> bool:
@@ -68,9 +78,28 @@ class VastAPIError(RuntimeError):
         return self.status_code is not None and 400 <= self.status_code < 500
 
 
+class TemplateWritesDisabledError(VastAPIError):
+    """A template write in preserve mode (VAST_TEMPLATE_MODE); nothing was sent."""
+
+
 def http_status(exc: Exception) -> int | None:
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return status if isinstance(status, int) else None
+
+
+def _retry_after(exc: Exception) -> float | None:
+    """Seconds from a Retry-After header, at most an hour. Dates are ignored."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    value = str(headers.get("Retry-After") or "")
+    return min(float(value), 3600.0) if value.isdecimal() else None
+
+
+def _read_error(what: str, exc: Exception) -> VastAPIError:
+    """Without the text of the answer: it can hold credentials of a template."""
+    return VastAPIError(
+        f"{what} failed: {type(exc).__name__}",
+        status_code=http_status(exc), retry_after=_retry_after(exc),
+    )
 
 
 def api_detail(exc: Exception) -> str:
@@ -90,6 +119,11 @@ def api_detail(exc: Exception) -> str:
         if body:
             text = f"{text}: {body[:500]}"
     return text
+
+
+def _without(value: str, text: str) -> str:
+    """Drop a secret that Vast.ai repeated in its error."""
+    return text.replace(value, "<value>") if value else text
 
 
 def _is_not_found(exc: Exception) -> bool:
@@ -247,6 +281,12 @@ class InstanceState:
     # still loading means the host gave up on starting it.
     intended_status: str | None = None
     label: str | None = None
+    template_hash: str | None = None
+    # What the rental was started with, as Vast.ai reports it.
+    image: str | None = None
+    onstart: str | None = None
+    args: tuple[str, ...] = ()
+    env: dict[str, str] | None = field(default=None, repr=False)
 
     @property
     def start_failure(self) -> str | None:
@@ -293,6 +333,11 @@ class InstanceState:
             container_error=_container_error(raw),
             intended_status=str(raw["intended_status"]) if raw.get("intended_status") else None,
             label=str(raw["label"]) if raw.get("label") else None,
+            template_hash=raw.get("template_hash_id") or None,
+            image=raw.get("image_uuid") or None,
+            onstart=raw.get("onstart") or None,
+            args=tuple(map(str, raw.get("image_args") or ())),
+            env=_rental_env(raw.get("extra_env")),
         )
 
 
@@ -320,6 +365,14 @@ def _container_error(raw: dict[str, Any]) -> str | None:
         return None
     first = msg.splitlines()[0] if msg else ""
     return first[:300]
+
+
+def _rental_env(raw: Any) -> dict[str, str] | None:
+    """Name to value, None when unknown. Vast.ai lists ``[[name, value], ...]``
+    with the published ports among them; the SDK makes it a dict."""
+    if not isinstance(raw, dict):
+        return None
+    return {str(k): str(v) for k, v in raw.items() if not str(k).startswith("-p ")}
 
 
 def args_for_onstart(onstart: str) -> list[str]:
@@ -489,6 +542,11 @@ class VastClient:
             parts.extend(f"-p {int(p)}:{int(p)}" for p in ports)
         return " ".join(parts) if parts else None
 
+    @staticmethod
+    def _check_template_write() -> None:
+        if CONFIG.preserve_templates:
+            raise TemplateWritesDisabledError("this operator does not change Vast.ai templates")
+
     async def create_template(
         self,
         *,
@@ -503,6 +561,7 @@ class VastClient:
         private: bool,
         image_login: str | None,
     ) -> dict[str, Any]:
+        self._check_template_write()
         kwargs: dict[str, Any] = {
             "name": name,
             "image": image,
@@ -596,8 +655,27 @@ class VastClient:
                 return row
         return None
 
-    async def find_templates(self, name: str) -> list[dict[str, Any]]:
-        """Templates of this account with the given name (adoption after a lost answer)."""
+    async def find_templates(
+        self, name: str, *, creator_id: int | None = None, hash_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Templates with exactly this name.
+
+        With ``creator_id`` the list is complete or the call fails. The SDK
+        turns every unexpected answer into an empty list, so this reads the
+        answer itself, and once: the caller has its own backoff. Rows hold
+        registry credentials and must not reach a status or a log.
+        """
+        if creator_id is not None:
+            query: dict[str, Any] = {"name": {"eq": name}, "creator_id": {"eq": creator_id}}
+            if hash_id is not None:
+                query["hash_id"] = {"eq": hash_id}
+            try:
+                found: list[dict[str, Any]] = await self._run(self._search_all_templates, query)
+                return found
+            except VastAPIError:
+                raise
+            except Exception as exc:
+                raise _read_error("template search", exc) from exc
         try:
             rows = await self._run(self._sdk.search_templates, query={"name": {"eq": name}})
         except Exception as exc:
@@ -605,6 +683,27 @@ class VastClient:
                 f"search_templates failed: {api_detail(exc)}", status_code=http_status(exc)
             ) from exc
         return [r for r in rows or [] if isinstance(r, dict) and r.get("name") == name]
+
+    def _search_all_templates(self, query: dict[str, Any]) -> list[dict[str, Any]]:
+        args: dict[str, Any] = {"select_cols": ["*"], "select_filters": query}
+        found: list[dict[str, Any]] = []
+        for _ in range(_MAX_TEMPLATE_PAGES):
+            response = self._sdk_once.client.get("/template/", query_args=args)
+            response.raise_for_status()
+            answer = response.json()
+            if answer == _NO_TEMPLATES and not found:
+                return found
+            if not isinstance(answer, dict) or answer.get("success") is not True:
+                break
+            rows = answer.get("templates")
+            if not isinstance(rows, list) or not 0 < len(rows) < TEMPLATE_SEARCH_LIMIT:
+                break
+            found += rows
+            # Vast.ai sends no token here today; other lists of its API do.
+            if not answer.get("next_token"):
+                return found
+            args["after_token"] = answer["next_token"]
+        raise VastAPIError("Vast.ai returned an incomplete template search")
 
     async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
         """Every rental on the account, raw rows (label, template hash, status).
@@ -640,6 +739,7 @@ class VastClient:
         private: bool,
         image_login: str | None,
     ) -> dict[str, Any]:
+        self._check_template_write()
         # SDK's update_template is a thin wrapper that does NOT translate
         # high-level flags (ssh=True/jupyter=True) the way create_template does.
         # It forwards directly to ``offers.update_template``, which expects the
@@ -679,6 +779,7 @@ class VastClient:
         hash_id: str | None = None,
         template_id: int | None = None,
     ) -> None:
+        self._check_template_write()
         if not hash_id and not template_id:
             raise VastAPIError("delete_template requires hash_id or template_id")
         kwargs: dict[str, Any] = {}
@@ -703,7 +804,7 @@ class VastClient:
         except NotLeaderError:
             raise
         except Exception as exc:
-            raise VastAPIError(f"create_env_var failed: {api_detail(exc)}") from exc
+            raise VastAPIError(f"create_env_var failed: {_without(value, api_detail(exc))}") from exc
         return raw if isinstance(raw, dict) else {}
 
     async def update_env_var(self, name: str, value: str) -> dict[str, Any]:
@@ -713,7 +814,7 @@ class VastClient:
         except NotLeaderError:
             raise
         except Exception as exc:
-            raise VastAPIError(f"update_env_var failed: {api_detail(exc)}") from exc
+            raise VastAPIError(f"update_env_var failed: {_without(value, api_detail(exc))}") from exc
         return raw if isinstance(raw, dict) else {}
 
     async def delete_env_var(self, name: str) -> None:
@@ -735,6 +836,23 @@ class VastClient:
         except Exception as exc:
             raise VastAPIError(f"show_env_vars failed: {api_detail(exc)}") from exc
         return raw if isinstance(raw, dict) else {}
+
+    async def account_env_names(self) -> set[str]:
+        """Names of all account env vars, or an error: never a guess of "none"."""
+
+        def _read() -> Any:
+            response = self._sdk_once.client.get("/secrets/")
+            response.raise_for_status()
+            return response.json()
+
+        try:
+            answer = await self._run(_read)
+        except Exception as exc:
+            raise _read_error("list of account env vars", exc) from exc
+        secrets = answer.get("secrets") if isinstance(answer, dict) else None
+        if not isinstance(secrets, dict) or answer.get("success") is not True:
+            raise VastAPIError("Vast.ai returned no list of account env vars")
+        return set(secrets)
 
     async def destroy_instance(self, instance_id: int) -> None:
         """Destroy a rental of this client's owner. An already gone one is fine.
