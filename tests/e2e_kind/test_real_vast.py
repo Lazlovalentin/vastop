@@ -106,6 +106,19 @@ def real(cluster: Cluster) -> Iterator[dict[str, Any]]:
         _teardown(cluster, ctx)
 
 
+def account_env(sdk: Any) -> list[str]:
+    """Names (never values) of the account-level env vars the test may accept.
+
+    Vast.ai injects them into every rental, so the hosts of the test rentals get
+    them too. The operator refuses that unless VASTOP_REAL_ACCOUNT_ENV=1 says
+    that it is wanted for this account.
+    """
+    names = sorted(sdk.client.get("/secrets/").json()["secrets"])
+    if names and os.environ.get("VASTOP_REAL_ACCOUNT_ENV") != "1":
+        pytest.skip("the account has env vars that every rental would get")
+    return names
+
+
 def _ours(cluster: Cluster, name: str) -> set[int]:
     st = cluster.status("vastinstances", name)
     return {int(st[k]) for k in ("instanceId", "rolloverInstanceId") if st.get(k)}

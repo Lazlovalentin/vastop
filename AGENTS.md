@@ -535,7 +535,9 @@ and is set directly by the handler.
   images before running.
 - `tests/e2e_kind/test_ci06_migration.py` moves VastTemplate references to
   versions the way production will; `test_ci08_account_env.py` covers inherited
-  account env; `test_real_vast_versions.py` is the paid real Vast.ai check.
+  account env; `test_real_vast_versions.py` is the paid real Vast.ai check,
+  `test_real_vast_gpu_pool.py` the one for a group with certificates. Both skip on an
+  account with env vars unless `VASTOP_REAL_ACCOUNT_ENV=1`: test hosts get them too.
 - `tests/e2e_kind/test_p02_enrollment.py` issues, renews and revokes worker
   certificates with a real cert-manager. It is skipped unless the cluster has the
   `gpu-worker` issuer and its CertificateRequestPolicy.

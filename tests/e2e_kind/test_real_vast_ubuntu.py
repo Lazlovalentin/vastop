@@ -71,6 +71,11 @@ HEALTH_CHECK = {
     "failureThreshold": 12,
     "timeoutSeconds": 5,
 }
+# Vast.ai sometimes stops a rental while it loads; the operator then takes
+# another host, as it would in production.
+SELF_HEALING = {
+    "restartPolicy": "Always", "restartGraceSeconds": 60, "minRestartIntervalSeconds": 60,
+}
 BLUE_GREEN = {"type": "BlueGreen", "timeoutSeconds": 1500}
 
 

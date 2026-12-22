@@ -18,8 +18,15 @@ from typing import Any
 import pytest
 
 from .harness import CHART, Cluster, instance_cr, wait_until
-from .test_real_vast import SECRET, _ours, pytestmark, real  # noqa: F401
-from .test_real_vast_ubuntu import BLUE_GREEN, HEALTH_CHECK, ONSTART, _healthy, _order
+from .test_real_vast import SECRET, _ours, account_env, pytestmark, real  # noqa: F401
+from .test_real_vast_ubuntu import (
+    BLUE_GREEN,
+    HEALTH_CHECK,
+    ONSTART,
+    SELF_HEALING,
+    _healthy,
+    _order,
+)
 
 NAME = "vastop-e2e-versions"
 REPOSITORY = "docker.io/library/ubuntu"
@@ -29,10 +36,12 @@ IMAGE = (
 )
 
 
-def _publish(sdk: Any, version: str) -> dict[str, Any]:
+def _publish(
+    sdk: Any, version: str, name: str = NAME, onstart: str = ONSTART
+) -> dict[str, Any]:
     response = sdk.client.post("/template/", json_data={
-        "name": f"{NAME}-v{version}", "image": IMAGE, "tag": None, "href": None, "repo": None,
-        "env": f"-e RELEASE=v{version} -p 8080:8080", "onstart": ONSTART, "jup_direct": False,
+        "name": f"{name}-v{version}", "image": IMAGE, "tag": None, "href": None, "repo": None,
+        "env": f"-e RELEASE=v{version} -p 8080:8080", "onstart": onstart, "jup_direct": False,
         "ssh_direct": False, "use_jupyter_lab": False, "runtype": "ssh", "use_ssh": True,
         "jupyter_dir": None, "docker_login_repo": None, "extra_filters": {},
         "recommended_disk_space": 16.0, "readme": None, "readme_visible": True, "desc": None,
@@ -52,6 +61,7 @@ def versions(cluster: Cluster, real: dict[str, Any]) -> Iterator[dict[str, Any]]
         config={"syncIntervalSeconds": 15, "healthProbeIntervalSeconds": 10,
                 "orderRefreshSeconds": 120, "templateMode": "preserve"},
         release_policy={
+            "accountEnv": account_env(sdk),
             "creatorIds": {"default": owner}, "roles": {NAME: {"images": [REPOSITORY]}},
         },
     )
@@ -83,7 +93,8 @@ def _rented_template(real: dict[str, Any], iid: int) -> Any:  # noqa: F811
 def test_real_versions(
     cluster: Cluster, real: dict[str, Any], versions: dict[str, Any]  # noqa: F811
 ) -> None:
-    spec = {**_version("0.0.1"), "healthCheck": HEALTH_CHECK, "updateStrategy": BLUE_GREEN}
+    spec = {**_version("0.0.1"), "healthCheck": HEALTH_CHECK, "updateStrategy": BLUE_GREEN,
+            **SELF_HEALING}
     instance = instance_cr("ver-i", NAME, "ver-o")
     instance["spec"] |= spec
     cluster.apply(_order("ver-o"), instance)

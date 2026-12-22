@@ -158,13 +158,12 @@ def _can(cluster: Cluster, who: str, verb: str, what: str, *extra: str) -> bool:
     return answer.strip().endswith("yes")
 
 
-@pytest.fixture(scope="module")
-def pki(cluster: Cluster, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+def prepare_pki(cluster: Cluster, folder: Path) -> dict[str, Any]:
+    """The service's TLS files and the worker CA; returns the chart values."""
     if not cluster.kubectl(
         "get", "issuers.cert-manager.io", "gpu-worker", "-n", PKI_NS, "-o", "name", check=False
     ).strip().startswith("issuer"):
         pytest.skip("no gpu-worker issuer: see the head of this file")
-    folder = tmp_path_factory.mktemp("pki")
     server_ca = Ca("server-ca")
     write_server_certificate(folder, server_ca)
     (folder / "server-ca.crt").write_bytes(server_ca.cert.public_bytes(PEM))
@@ -176,23 +175,34 @@ def pki(cluster: Cluster, tmp_path_factory: pytest.TempPathFactory) -> Iterator[
          "data": {"ca.crt": _worker_ca(cluster)}},
         namespace=PKI_NS,
     )
+    return {
+        "rbac": {"secretNamespaces": [NAMESPACE]},
+        "enrollment": {
+            "enabled": True, "url": URL, "trustDomain": _domain(cluster),
+            "tlsSecretName": "enrollment-tls",
+        },
+    }
+
+
+def restart_service(cluster: Cluster) -> None:
+    """A changed server certificate from an earlier run needs a fresh pod."""
+    cluster.kubectl("rollout", "restart", f"deploy/{DEPLOYMENT}", "-n", PKI_NS)
+    cluster.kubectl("rollout", "status", f"deploy/{DEPLOYMENT}", "-n", PKI_NS, "--timeout=120s")
+
+
+@pytest.fixture(scope="module")
+def pki(cluster: Cluster, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    folder = tmp_path_factory.mktemp("pki")
+    values = prepare_pki(cluster, folder)
     cluster.install_operator(
         CHART, "vastop", "e2e",
         release_policy={
             "creatorIds": {"default": 1},
             "roles": {"media": {"images": [REPOSITORY], "enrollment": True}},
         },
-        values={
-            "rbac": {"secretNamespaces": [NAMESPACE]},
-            "enrollment": {
-                "enabled": True, "url": URL, "trustDomain": _domain(cluster),
-                "tlsSecretName": "enrollment-tls",
-            },
-        },
+        values=values,
     )
-    # A changed server certificate from an earlier run needs a fresh pod.
-    cluster.kubectl("rollout", "restart", f"deploy/{DEPLOYMENT}", "-n", PKI_NS)
-    cluster.kubectl("rollout", "status", f"deploy/{DEPLOYMENT}", "-n", PKI_NS, "--timeout=120s")
+    restart_service(cluster)
     yield folder
     cluster.kubectl("delete", "vastenrollments.vast.ai", "--all", "-n", PKI_NS, check=False)
 
