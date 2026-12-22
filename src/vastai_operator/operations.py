@@ -272,6 +272,8 @@ class Journal:
     seen: dict[str, Any]
     reason: str = ""
     require_healthy: bool = False
+    # Number of the last launch this object tried; part of a worker's identity.
+    generation: int = field(default=0, init=False)
     _version: str | None = field(default=None, init=False)
 
     async def open(self, client: VastClient) -> None:
@@ -294,6 +296,7 @@ class Journal:
             if status.get(key) and status[key] != self.seen.get(key):
                 raise LaunchRefused(f"status.{key} is already {status[key]}", delay=30)
         self._version = str(live["metadata"]["resourceVersion"])
+        self.generation = int(status.get("launchGeneration") or 0)
         return status
 
     async def begin(self, rental: dict[str, Any]) -> str:
@@ -311,11 +314,13 @@ class Journal:
         for _ in range(_WRITE_ATTEMPTS):
             version = await _write_status(
                 self.ref,
-                {"operation": operation, "launchAttempted": True, **self._pins(rental)},
+                {"operation": operation, "launchAttempted": True,
+                 "launchGeneration": self.generation + 1, **self._pins(rental)},
                 self._version,
             )
             if version is not None:
                 self._version = version
+                self.generation += 1
                 return str(operation["label"])
             await self._check_live()  # somebody wrote in between: still allowed?
         raise LaunchRefused("VastInstance keeps changing; launch postponed", delay=15)

@@ -19,6 +19,7 @@ from prometheus_client import start_http_server
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector, CollectorRegistry
 
+from . import enrollment
 from .config import CONFIG
 from .problems import current_problems, parse_time
 
@@ -52,12 +53,23 @@ class InstanceLister:
             return self._api
 
     def __call__(self) -> Iterator[dict[str, Any]]:
+        yield from self._pages(self._client().list_cluster_custom_object, CONFIG.kind_plural)
+
+    def enrollments(self) -> Iterator[dict[str, Any]]:
+        yield from self._pages(
+            self._client().list_namespaced_custom_object,
+            CONFIG.enrollment_namespace,
+            enrollment.PLURAL,
+        )
+
+    @staticmethod
+    def _pages(call: Callable[..., Any], *where: str) -> Iterator[dict[str, Any]]:
         token = ""
         while True:
-            page = self._client().list_cluster_custom_object(
+            page = call(
                 CONFIG.api_group,
                 CONFIG.api_version,
-                CONFIG.kind_plural,
+                *where,
                 limit=PAGE_SIZE,
                 _continue=token,
                 _request_timeout=API_TIMEOUT_SECONDS,
@@ -76,8 +88,14 @@ def load_config(configuration: Any) -> None:
 
 
 class InstanceCollector(Collector):
-    def __init__(self, list_instances: ListInstances, is_leader: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        list_instances: ListInstances,
+        is_leader: Callable[[], bool],
+        list_enrollments: ListInstances = tuple,
+    ) -> None:
         self._list_instances = list_instances
+        self._list_enrollments = list_enrollments
         self._is_leader = is_leader
 
     def describe(self) -> Iterable[Metric]:
@@ -90,6 +108,7 @@ class InstanceCollector(Collector):
         )
         if leader:  # one source, or every alert would exist once per replica
             yield from _instance_metrics(self._list_instances())
+            yield _certificate_metric(self._list_enrollments())
 
 
 def _instance_metrics(instances: Iterable[dict[str, Any]]) -> list[Metric]:
@@ -126,6 +145,23 @@ def _instance_metrics(instances: Iterable[dict[str, Any]]) -> list[Metric]:
     return [info, problem, last_event]
 
 
+def _certificate_metric(records: Iterable[dict[str, Any]]) -> Metric:
+    expiry = GaugeMetricFamily(
+        "vastop_worker_certificate_expiry_timestamp_seconds",
+        "Unix time at which the latest certificate of a rental expires.",
+        labels=["namespace", "vastinstance", "rental_id"],
+    )
+    for obj in records:
+        spec = obj["spec"]
+        certificate = (obj.get("status") or {}).get("certificate") or {}
+        end = parse_time(certificate.get("notAfter"))
+        if end is not None and not spec.get("revokedAt"):
+            owner = spec["instance"]
+            labels = [owner["namespace"], owner["name"], str(spec["rentalId"])]
+            expiry.add_metric(labels, end.timestamp())
+    return expiry
+
+
 def serve(
     port: int = PORT,
     *,
@@ -134,7 +170,10 @@ def serve(
 ) -> WSGIServer:
     """Serve /metrics from a daemon thread."""
     registry = CollectorRegistry()
-    registry.register(InstanceCollector(list_instances or InstanceLister(), is_leader))
+    lister = InstanceLister()
+    registry.register(InstanceCollector(
+        list_instances or lister, is_leader, lister.enrollments if enrollment.enabled() else tuple
+    ))
     server, _ = start_http_server(port, registry=registry)
     logger.info("Serving metrics on port %s", server.server_port)
     return server

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -55,6 +56,23 @@ class OperatorConfig:
     # also not for a VastTemplate that is edited, retired or deleted.
     preserve_templates: bool = True
     release_policy: ReleasePolicy = field(default_factory=ReleasePolicy)
+    # Worker certificates. Where rentals reach the enrollment service; empty
+    # turns enrollment off. The rest is shared by the operator and the service.
+    enrollment_url: str = ""
+    enrollment_namespace: str = "vast-enrollment"
+    enrollment_ttl_seconds: float = 3600.0
+    enrollment_trust_domain: str = ""
+    enrollment_issuer: str = "gpu-worker"
+
+    def __post_init__(self) -> None:
+        """A half configured enrollment must not start."""
+        if self.enrollment_url and not re.fullmatch(r"https://[^\s'\"\\]+", self.enrollment_url):
+            raise ValueError("VAST_ENROLLMENT_URL must be an https URL")
+        if not 600 <= self.enrollment_ttl_seconds <= 86400:
+            raise ValueError("VAST_ENROLLMENT_TTL must be 600 to 86400 seconds")
+        roles = sorted(n for n, role in self.release_policy.roles.items() if role.enrollment)
+        if roles and not self.enrollment_url:
+            raise ValueError(f"roles {', '.join(roles)} need enrollment, but it has no URL")
 
     @classmethod
     def from_env(cls) -> OperatorConfig:
@@ -72,6 +90,11 @@ class OperatorConfig:
             lease_retry_seconds=float(os.getenv("VAST_LEASE_RETRY", "5")),
             preserve_templates=_preserve_templates(),
             release_policy=ReleasePolicy.from_json(os.getenv("VAST_RELEASE_POLICY", "")),
+            enrollment_url=os.getenv("VAST_ENROLLMENT_URL", ""),
+            enrollment_namespace=os.getenv("VAST_ENROLLMENT_NAMESPACE", "vast-enrollment"),
+            enrollment_ttl_seconds=float(os.getenv("VAST_ENROLLMENT_TTL", "3600")),
+            enrollment_trust_domain=os.getenv("VAST_ENROLLMENT_TRUST_DOMAIN", ""),
+            enrollment_issuer=os.getenv("VAST_ENROLLMENT_ISSUER", "gpu-worker"),
         )
 
 

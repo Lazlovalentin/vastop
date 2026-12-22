@@ -62,6 +62,7 @@ releasePolicy:
   #    envOverrides:
   #      NUM_MEDIA_WORKERS: ["1", "2"]
   #    requiredAccountEnv: [HF_TOKEN]
+  #    enrollment: true         # give its rentals a worker certificate, see below
 
 # Vast.ai API key. The operator falls back to the VAST_API_KEY env var when a
 # CR has no apiKeySecretRef, so wiring it here is optional but convenient.
@@ -95,8 +96,34 @@ metrics:
     # Needs Prometheus 2.42 or later.
     keepFiringFor: 5m
     operatorDownFor: 5m
+    # Workers renew after two thirds of 24 hours, so 8 hours are left then.
+    certificateExpiresWithinSeconds: 14400
     # Default: the runbooks in the GitHub repository.
     runbookBaseUrl: ""
+
+# Client certificates for workers. The operator gives every rental of a role with
+# `enrollment: true` a one-time token; a separate HTTPS service exchanges it for a
+# 24 hour certificate from a cert-manager Issuer. The namespace, the Issuer, its
+# approval policy and the ServiceAccount (with rights on CertificateRequests)
+# have to exist already. Needs rbac.secretNamespaces without this namespace.
+enrollment:
+  enabled: false
+  url: ""                       # https URL at which rentals reach the service
+  trustDomain: ""               # spiffe://<trustDomain>/worker/<rental>/<generation>
+  namespace: vast-enrollment
+  serviceAccountName: enrollment
+  issuer: gpu-worker
+  tokenTtlSeconds: 3600         # from the launch to the first certificate, 600-86400
+  replicas: 2
+  tlsSecretName: ""             # server certificate for the host in url
+  trustConfigMapName: gpu-worker-trust  # ca.crt: the CA(s) of worker certificates
+  service:
+    # TLS must reach the pod untouched: renewals authenticate with it.
+    type: ClusterIP
+    annotations: {}
+  resources:
+    requests: {cpu: 20m, memory: 96Mi, ephemeral-storage: 16Mi}
+    limits: {memory: 256Mi}
 
 serviceAccount:
   create: true

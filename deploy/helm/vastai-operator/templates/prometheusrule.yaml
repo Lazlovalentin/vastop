@@ -63,4 +63,18 @@ spec:
             summary: "No active vastai-operator"
             description: "No operator replica reports itself active. Rentals keep running, but nothing is repaired, and other Vast alerts may resolve although their problem remains."
             runbook_url: {{ $runbooks }}/VastOperatorDown.md
+{{- if .Values.enrollment.enabled }}
+        - alert: VastWorkerCertificateExpiring
+          expr: |
+            min by (namespace, vastinstance, rental_id) (
+              vastop_worker_certificate_expiry_timestamp_seconds
+            ) - time() < {{ $rule.certificateExpiresWithinSeconds | int }}
+          for: 5m
+          labels:
+            severity: {{ index $severity "VastWorkerCertificateExpiring" | default "critical" }}
+          annotations:
+            summary: "Worker certificate of VastInstance {{`{{ $labels.namespace }}/{{ $labels.vastinstance }}`}} is not renewed"
+            description: "Rental {{`{{ $labels.rental_id }}`}} should have renewed its client certificate by now. It cannot connect any more once the certificate has expired."
+            runbook_url: {{ $runbooks }}/VastWorkerCertificateExpiring.md
+        {{- end }}
 {{- end }}

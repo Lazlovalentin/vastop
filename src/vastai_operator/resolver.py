@@ -42,6 +42,8 @@ class TemplateSpec:
     # Digest of what the manifest asks for, and of what the rental then runs.
     launch_request: str | None = None
     launch_revision: str | None = None
+    # The rental gets a one-time token for a worker certificate (enrollment.py).
+    enroll: bool = False
 
     @property
     def resolved_marker(self) -> str:

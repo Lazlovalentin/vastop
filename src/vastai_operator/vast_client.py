@@ -21,7 +21,7 @@ try:
 except ImportError:  # pragma: no cover - fallback to deprecated package name
     from vastai_sdk import VastAI  # type: ignore[import-not-found,no-redef]
 
-from . import leadership
+from . import enrollment, leadership
 from .config import CONFIG
 from .labels import owner_uid
 from .leadership import NotLeaderError, NotSentError
@@ -502,6 +502,7 @@ class VastClient:
             kwargs["onstart_cmd"] = onstart
         if ssh_key:
             kwargs["extra"] = {"ssh_key": ssh_key}
+        token = (env or {}).get(enrollment.TOKEN_ENV, "")
 
         try:
             raw = await self._run_write(self._sdk_once.create_instance, **kwargs)
@@ -509,11 +510,12 @@ class VastClient:
             raise
         except Exception as exc:
             raise VastAPIError(
-                f"create_instance failed: {api_detail(exc)}", status_code=http_status(exc)
+                f"create_instance failed: {_without(token, api_detail(exc))}",
+                status_code=http_status(exc),
             ) from exc
         instance_id = self._extract_instance_id(raw)
         if instance_id is None:
-            raise VastAPIError(f"create_instance returned no id: {raw!r}")
+            raise VastAPIError(f"create_instance returned no id: {_without(token, repr(raw))}")
         logger.info("Created Vast.ai instance %s from offer %s", instance_id, offer_id)
         return instance_id
 
@@ -868,6 +870,7 @@ class VastClient:
         owner = owner_uid(state.label) if state is not None else None
         if owner is not None and owner != self._owner_uid:
             raise NotOwnedError(f"instance {instance_id} belongs to VastInstance uid {owner}")
+        await enrollment.revoke_rental(self._owner_uid, instance_id)
         try:
             await self._run_write(self._sdk.destroy_instance, id=instance_id)
         except NotLeaderError:

@@ -259,6 +259,11 @@ spec:
                 launchAttempted:
                   type: boolean
                   description: A create call was sent at least once; deletion then checks Vast.ai for leftovers.
+                launchGeneration:
+                  type: integer
+                  description: |
+                    Number of the last launch that was started. Each one gets the
+                    next number; it is part of a worker's identity.
                 operationBlocked:
                   type: string
                   nullable: true

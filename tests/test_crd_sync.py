@@ -30,6 +30,7 @@ def test_every_crd_kind_is_served_by_a_handler_module() -> None:
     sources = "".join(
         p.read_text() for p in (ROOT / "src" / "vastai_operator" / "handlers").glob("*.py")
     )
+    plurals -= {"vastenrollments"}  # no handler: enrollment.py and the service use it
     missing = [p for p in plurals if f'"{p}"' not in sources]
     assert not missing, f"CRDs without a handler: {missing}"
 

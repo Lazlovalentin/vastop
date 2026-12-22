@@ -122,3 +122,42 @@ def test_alerts_fire_and_resolve(tmp_path):
     for command in (["check", "rules", "rules.json"], ["test", "rules", "test.json"]):
         proc = subprocess.run(["promtool", *command], cwd=tmp_path, capture_output=True, text=True)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not shutil.which("promtool"), reason="promtool not installed")
+def test_certificate_alert(tmp_path):
+    values = {
+        "enrollment.enabled": True, "enrollment.url": "https://enroll.example.com",
+        "enrollment.trustDomain": "gpu.example.com", "enrollment.tlsSecretName": "tls",
+        "rbac.secretNamespaces": ["prod"], "metrics.prometheusRule.enabled": True,
+    }
+    args = [x for k, v in values.items() for x in ("--set-json", f"{k}={json.dumps(v)}")]
+    out = subprocess.run(
+        ["helm", "template", "vastop", str(CHART), "-n", "sys", *args,
+         "-s", "templates/prometheusrule.yaml"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    rules = yaml.safe_load(out)["spec"]["groups"][0]["rules"]
+    (rule,) = [r for r in rules if r["alert"] == "VastWorkerCertificateExpiring"]
+    runbook = rule.pop("annotations")["runbook_url"].rsplit("/", 1)[1]
+    assert (ROOT / "docs" / "runbooks" / runbook).is_file()
+    (tmp_path / "rules.json").write_text(
+        json.dumps({"groups": [{"name": "vast", "rules": [rule]}]}))
+    labels = {"severity": "critical", "namespace": "prod", "vastinstance": "gpu", "rental_id": "7"}
+    # Expires after 5 h; renewed for another day at 2 h.
+    series = ("vastop_worker_certificate_expiry_timestamp_seconds"
+              '{namespace="prod",vastinstance="gpu",rental_id="7"}')
+    test = {
+        "interval": "1m",
+        "input_series": [{"series": series, "values": "18000x119 104400x60"}],
+        "alert_rule_test": [
+            {"eval_time": f"{minute}m", "alertname": rule["alert"],
+             "exp_alerts": [{"exp_labels": labels}] if firing else []}
+            for minute, firing in {55: False, 70: True, 119: True, 130: False}.items()
+        ],
+    }
+    (tmp_path / "test.json").write_text(json.dumps(
+        {"rule_files": ["rules.json"], "evaluation_interval": "1m", "tests": [test]}))
+    proc = subprocess.run(
+        ["promtool", "test", "rules", "test.json"], cwd=tmp_path, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr

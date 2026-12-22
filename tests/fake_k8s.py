@@ -40,7 +40,8 @@ class FakeK8s:
         return stored
 
     def get_namespaced_custom_object(
-        self, *, group: str, version: str, namespace: str, plural: str, name: str
+        self, *, group: str, version: str, namespace: str, plural: str, name: str,
+        **_: Any,
     ) -> dict[str, Any]:
         obj = self.objects.get((plural, name))
         if obj is None:
@@ -49,8 +50,15 @@ class FakeK8s:
 
     def patch_namespaced_custom_object_status(
         self, *, group: str, version: str, namespace: str, plural: str, name: str,
-        body: dict[str, Any],
+        body: dict[str, Any], **_: Any,
     ) -> dict[str, Any]:
+        obj = self._current(plural, name, body)
+        self.status_patches.append(copy.deepcopy(body))
+        merge(obj["status"], body["status"])
+        obj["metadata"]["resourceVersion"] = str(int(obj["metadata"]["resourceVersion"]) + 1)
+        return copy.deepcopy(obj)
+
+    def _current(self, plural: str, name: str, body: dict[str, Any]) -> dict[str, Any]:
         obj = self.objects.get((plural, name))
         if obj is None:
             raise ApiException(status=404)
@@ -58,13 +66,11 @@ class FakeK8s:
         for key in ("uid", "resourceVersion"):
             if key in wanted and wanted[key] != obj["metadata"][key]:
                 raise ApiException(status=409)
-        self.status_patches.append(copy.deepcopy(body))
-        merge(obj["status"], body["status"])
-        obj["metadata"]["resourceVersion"] = str(int(obj["metadata"]["resourceVersion"]) + 1)
-        return copy.deepcopy(obj)
+        return obj
 
     def list_namespaced_custom_object(
-        self, *, group: str, version: str, namespace: str, plural: str, label_selector: str
+        self, *, group: str, version: str, namespace: str, plural: str, label_selector: str,
+        **_: Any,
     ) -> dict[str, Any]:
         key, _, value = label_selector.partition("=")
         return {"items": [
@@ -73,26 +79,28 @@ class FakeK8s:
         ]}
 
     def create_namespaced_custom_object(
-        self, *, group: str, version: str, namespace: str, plural: str, body: dict[str, Any]
+        self, *, group: str, version: str, namespace: str, plural: str, body: dict[str, Any],
+        dry_run: str | None = None, **_: Any,
     ) -> dict[str, Any]:
         name = body["metadata"]["name"]
         if (plural, name) in self.objects:
             raise ApiException(status=409)
         new = copy.deepcopy(body)
-        return self.add(plural, name, metadata=new["metadata"], spec=new["spec"])
+        if dry_run:
+            return new
+        return copy.deepcopy(self.add(plural, name, metadata=new["metadata"], spec=new["spec"]))
 
     def patch_namespaced_custom_object(
         self, *, group: str, version: str, namespace: str, plural: str, name: str,
-        body: dict[str, Any],
+        body: dict[str, Any], **_: Any,
     ) -> dict[str, Any]:
-        obj = self.objects.get((plural, name))
-        if obj is None:
-            raise ApiException(status=404)
+        obj = self._current(plural, name, body)
         merge(obj, copy.deepcopy(body))
+        obj["metadata"]["resourceVersion"] = str(int(obj["metadata"]["resourceVersion"]) + 1)
         return copy.deepcopy(obj)
 
     def delete_namespaced_custom_object(
-        self, *, group: str, version: str, namespace: str, plural: str, name: str
+        self, *, group: str, version: str, namespace: str, plural: str, name: str, **_: Any,
     ) -> None:
         if self.objects.pop((plural, name), None) is None:
             raise ApiException(status=404)

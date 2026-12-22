@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from . import releases
+from . import enrollment, releases
 from .leadership import NotSentError
 from .operations import Journal, rental_record
 from .resolver import (
@@ -114,14 +114,17 @@ async def launch_instance(
     for pick in candidates[:MAX_OFFER_ATTEMPTS]:
         label = await journal.begin(rental_record(template, pick))
         try:
-            instance_id = await _create(client, template, spec, pick, label)
-        except NotSentError:
+            injected = await _launch_env(template, journal, label)
+            instance_id = await _create(client, template, spec, pick, label, injected)
+        except (NotSentError, enrollment.EnrollmentError):
             await journal.not_sent()
             raise
         except VastAPIError as exc:
             if not exc.rejected:
                 raise LaunchError(f"Vast.ai create failed: {exc}") from exc
             await journal.rejected()
+            if template.enroll:
+                await enrollment.discard(label.rsplit("/", 1)[-1])
             logger.warning("Offer %s refused (%s); trying the next one", pick.offer_id, exc)
             refusals.append(f"offer {pick.offer_id}: {exc}")
             continue
@@ -142,15 +145,23 @@ async def launch_instance(
     raise LaunchError("Vast.ai create failed: " + "; ".join(refusals))
 
 
+async def _launch_env(template: TemplateSpec, journal: Journal, label: str) -> dict[str, str]:
+    """Env the operator sets itself (manifests cannot use the prefix), new for
+    every rental and therefore not part of the launch revision."""
+    if not template.binding:
+        return {}
+    launch_id = label.rsplit("/", 1)[-1]
+    env = {"VASTOP_LAUNCH_ID": launch_id}
+    if template.enroll:
+        env |= await enrollment.register(journal.ref, launch_id, journal.generation, template)
+    return env
+
+
 async def _create(
     client: VastClient, template: TemplateSpec, spec: dict[str, Any], pick: OrderPick,
-    label: str,
+    label: str, injected: dict[str, str],
 ) -> int:
-    env = _merge_env(template, spec)
-    if template.binding:
-        # Set by the operator only (manifests cannot use the prefix), new for
-        # every rental and therefore not part of the launch revision.
-        env["VASTOP_LAUNCH_ID"] = label.rsplit("/", 1)[-1]
+    env = _merge_env(template, spec) | injected
     return await client.create_instance(
         offer_id=pick.offer_id,
         label=label,

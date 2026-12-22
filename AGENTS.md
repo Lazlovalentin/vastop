@@ -376,6 +376,21 @@ required before changing behavior:
     changed spec now. It has no state of its own: everything is read from the
     children. The last applied spec is the annotation `vast.ai/group-applied-spec`.
 
+5p. **`enrollment.py`**, **`enrollment_service.py`**, **`worker_cert.py`** —
+    client certificates for workers (opt-in: `VAST_ENROLLMENT_URL` plus
+    `enrollment: true` on a role of the release policy; versioned templates
+    only). `enrollment.register` stores a `VastEnrollment` named after the launch
+    id before the create and returns the token env. `enrollment.reconcile`, at the
+    start of every sync tick, writes `spec.rentalId` once the Vast.ai label and
+    template hash match the record. `VastClient.destroy_instance` revokes the
+    identity first; a failure there stops the destroy. The service is a process of
+    its own (`python -m vastai_operator.enrollment_service`, own ServiceAccount):
+    the operator writes `spec`, the service writes `status`. It keeps no state;
+    `_claim` spends a credential on one CSR with a compare-and-swap.
+    `worker_cert.py` holds the CSR and certificate checks. The issuer and its
+    approval policy live in the GitOps repo, `infrastructure/base/gpu-pki`;
+    `tests/pki.py` repeats that policy, so change both.
+
 5h. **`placement.py`** — kopf-free region/country/subdivision rules for
     `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`
     returns accepted (best-first), rejection counts and the region used.
@@ -521,6 +536,9 @@ and is set directly by the handler.
 - `tests/e2e_kind/test_ci06_migration.py` moves VastTemplate references to
   versions the way production will; `test_ci08_account_env.py` covers inherited
   account env; `test_real_vast_versions.py` is the paid real Vast.ai check.
+- `tests/e2e_kind/test_p02_enrollment.py` issues, renews and revokes worker
+  certificates with a real cert-manager. It is skipped unless the cluster has the
+  `gpu-worker` issuer and its CertificateRequestPolicy.
 - `tests/e2e_kind/test_alertmanager.py` installs kube-prometheus-stack and a
   webhook receiver: alerts must arrive and resolve. Use a kind cluster of its
   own. `tests/test_prometheus_rules.py` renders the chart and runs `promtool`
@@ -539,6 +557,12 @@ and is set directly by the handler.
   never destroys a rental. `templateRef` changes are compared by
   `launchRequest`, not by the marker in `resolvedTemplate`.
 - **The SDK turns `extra_env` into a dict**; the raw API returns a list of pairs.
+- **`VASTOP_*` env of a rental is set by the operator only** (`_launch_env`), is
+  new for every launch and must stay out of `launchRevision`. The enrollment
+  token must not reach a log, a status or an Event; `create_instance` removes it
+  from error texts.
+- **`EnrollmentError` is a `kopf.TemporaryError`, not a `VastAPIError`.** It is
+  raised before anything was sent to Vast.ai; do not catch it as a refused offer.
 - **Do not run two test suites at once**: they exhaust the local ports
   (`Errno 49`), and the local operators of `test_o04_ha.py` run from the
   checkout, so do not edit `src` meanwhile.

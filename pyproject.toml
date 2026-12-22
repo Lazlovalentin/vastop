@@ -17,6 +17,7 @@ dependencies = [
     "pydantic>=2.14",
     "httpx>=0.28",
     "prometheus-client>=0.22",
+    "cryptography>=50.0.0",
 ]
 
 [project.optional-dependencies]

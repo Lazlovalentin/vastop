@@ -19,7 +19,7 @@ from typing import Any
 
 import kopf
 
-from . import account_env, operations
+from . import account_env, enrollment, operations
 from .config import CONFIG
 from .operations import Journal
 from .resolver import TemplateSpec, is_versioned, resolve_api_key
@@ -190,6 +190,7 @@ def _template_spec(
         template_phase="Ready",
         policy=TemplatePolicy(enforce=True),
         binding=binding,
+        enroll=CONFIG.release_policy.roles[binding["name"]].enrollment,
         launch_request=launch_request(spec),
         # The effective values: an override that repeats the template's own
         # value does not make another revision.
@@ -262,4 +263,6 @@ async def prepare(
     """
     template = await resolve(client, spec, journal) if is_versioned(spec) else None
     await journal.open(client)
+    if template is not None and template.enroll:
+        await enrollment.preflight(journal.ref, template)
     return template

@@ -1,0 +1,116 @@
+# Worker certificates, opt-in. Apply after deploy/rbac.yaml. The namespace
+# vast-enrollment, the Issuer gpu-worker with its approval policy and the
+# ServiceAccount enrollment (with rights on CertificateRequests) must exist.
+#
+# deploy/rbac.yaml lets the operator read every Secret, so also the CA key of the
+# Issuer. Replace that rule with a Role per namespace first; the Helm chart
+# (rbac.secretNamespaces) insists on it.
+#
+# Replace the example.com values, and give the operator the same URL:
+#   VAST_ENROLLMENT_URL=https://enroll.example.com
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vastai-operator-enrollment-records
+  namespace: vast-enrollment
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vastai-operator-enrollment-records
+subjects:
+  - kind: ServiceAccount
+    name: vastai-operator
+    namespace: vastai-operator-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vastai-operator-enrollment-service
+  namespace: vast-enrollment
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vastai-operator-enrollment-service
+subjects:
+  - kind: ServiceAccount
+    name: enrollment
+    namespace: vast-enrollment
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vastai-enrollment
+  namespace: vast-enrollment
+spec:
+  selector:
+    app.kubernetes.io/name: vastai-enrollment
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vastai-enrollment
+  namespace: vast-enrollment
+  labels:
+    app.kubernetes.io/name: vastai-enrollment
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vastai-enrollment
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vastai-enrollment
+    spec:
+      serviceAccountName: enrollment
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: enrollment
+          image: vastai-operator:dev
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, vastai_operator.enrollment_service]
+          args: []
+          ports:
+            - name: https
+              containerPort: 8443
+          env:
+            - name: VAST_ENROLLMENT_TRUST_DOMAIN
+              value: gpu.example.com
+          readinessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+          livenessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: tls, mountPath: /etc/enrollment/tls, readOnly: true}
+            - {name: trust, mountPath: /etc/enrollment/trust, readOnly: true}
+          resources:
+            requests: {cpu: 20m, memory: 96Mi, ephemeral-storage: 16Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: tls
+          secret:
+            secretName: enrollment-tls
+        - name: trust
+          configMap:
+            name: gpu-worker-trust

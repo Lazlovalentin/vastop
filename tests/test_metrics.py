@@ -129,3 +129,38 @@ def test_operator_runs_without_metrics_when_the_port_is_taken(monkeypatch, caplo
     assert entrypoint.main() == 0
     assert started
     assert "address already in use" in caplog.text
+
+
+def test_certificate_expiry_of_valid_identities(monkeypatch):
+    def _record(rental: int | None, **spec: Any) -> dict[str, Any]:
+        owner = {"namespace": "prod", "name": "gpu", "uid": "u"}
+        issued = {"certificate": {"notAfter": "2026-01-01T00:00:00+00:00"}} if rental else {}
+        return {"spec": {"instance": owner, "rentalId": rental, **spec}, "status": issued}
+
+    class Api:
+        def __init__(self, client: Any) -> None:
+            """No connection is needed."""
+
+        def list_cluster_custom_object(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"items": []}
+
+        def list_namespaced_custom_object(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            assert args == ("vast.ai", "v1alpha1", "vast-enrollment", "vastenrollments")
+            return {"items": [_record(7), _record(8, revokedAt="now"), _record(None)]}
+
+    monkeypatch.setattr(metrics, "load_config", lambda configuration: None)
+    monkeypatch.setattr(metrics.k8s_client, "CustomObjectsApi", Api)
+    monkeypatch.setattr(metrics.enrollment, "enabled", lambda: True)
+    server = metrics.serve(0, is_leader=lambda: True)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/metrics") as resp:
+            text = resp.read().decode()
+    finally:
+        server.shutdown()
+        server.server_close()
+    found = [line for line in text.splitlines()
+             if line.startswith("vastop_worker_certificate_expiry_timestamp_seconds{")]
+    assert found == [
+        "vastop_worker_certificate_expiry_timestamp_seconds"
+        '{namespace="prod",rental_id="7",vastinstance="gpu"} 1.7672256e+09'
+    ]

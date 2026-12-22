@@ -24,3 +24,8 @@ def owner_uid(label: object) -> str | None:
     if len(parts) != 4 or parts[0] != PREFIX or not parts[2] or not parts[3]:
         return None
     return parts[2]
+
+
+def operation_id(label: object) -> str | None:
+    """The create call that made the rental, None for a foreign label."""
+    return str(label).split("/")[3] if owner_uid(label) else None

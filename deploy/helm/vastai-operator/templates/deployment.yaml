@@ -51,6 +51,14 @@ spec:
               value: {{ .Values.config.templateMode | quote }}
             - name: VAST_RELEASE_POLICY
               value: {{ .Values.releasePolicy | toJson | quote }}
+            {{- if .Values.enrollment.enabled }}
+            - name: VAST_ENROLLMENT_URL
+              value: {{ required "enrollment.url is required" .Values.enrollment.url | quote }}
+            - name: VAST_ENROLLMENT_NAMESPACE
+              value: {{ .Values.enrollment.namespace | quote }}
+            - name: VAST_ENROLLMENT_TTL
+              value: {{ .Values.enrollment.tokenTtlSeconds | int | quote }}
+            {{- end }}
             {{- if .Values.config.searchTimeoutSeconds }}
             - name: VAST_SEARCH_TIMEOUT
               value: {{ .Values.config.searchTimeoutSeconds | quote }}

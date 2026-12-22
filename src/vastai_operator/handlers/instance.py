@@ -9,12 +9,18 @@ from typing import Any
 
 import kopf
 
-from .. import operations, releases, surge
+from .. import enrollment, operations, releases, surge
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
 from ..launcher import LaunchError, LaunchResult, launch_instance, was_launched
 from ..operations import Journal, OperationBlocked, OperationPending, Ref
-from ..problems import OPERATION_BLOCKED, WORKER_UNHEALTHY, current_problems
+from ..problems import (
+    INSTANCE_TERMINATED,
+    OPERATION_BLOCKED,
+    RENTAL_EXPIRED,
+    WORKER_UNHEALTHY,
+    current_problems,
+)
 from ..releases import TemplateUnresolved, launch_request
 from ..resolver import (
     TemplateSpec,
@@ -429,6 +435,7 @@ async def on_delete(
     """Destroy everything this object rented; the finalizer stays until then."""
     ref = Ref(namespace, name, uid)
     async with operations.exclusive(ref, patch) as live:
+        await enrollment.remove_all(uid)
         if operations.observe_only(live["spec"]):
             logger.info("ObserveOnly: leaving the rental on Vast.ai")
         elif operations.ever_launched(live["status"]):
@@ -526,6 +533,7 @@ async def sync_status(
 ) -> None:
     ref = Ref(namespace, name, uid)
     async with operations.exclusive(ref, patch) as live:
+        await _reconcile_identities(live["spec"], live["status"], ref, logger)
         # The status now shows what an earlier tick rented, so its claim is over.
         surge.release(live["spec"], namespace, name)
         try:
@@ -534,6 +542,20 @@ async def sync_status(
             # Raising would hold back the next ticks, which mirror the rental.
             # status.templateLookup says when to search again.
             logger.warning("Launch postponed: %s", exc)
+
+
+async def _reconcile_identities(
+    spec: dict[str, Any], status: dict[str, Any], ref: Ref, logger: logging.Logger
+) -> None:
+    """Worker identities follow the rentals in the stored status. A failure here
+    must not stop the mirroring of a running rental."""
+    if not enrollment.enabled() or operations.observe_only(spec):
+        return
+    lost = bool(current_problems(status) & {INSTANCE_TERMINATED, RENTAL_EXPIRED})
+    try:
+        await enrollment.reconcile(_client_for(spec, ref), ref, status, lost=lost)
+    except (enrollment.EnrollmentError, VastAPIError) as exc:
+        logger.warning("Worker identities not up to date: %s", exc)
 
 
 async def _sync(

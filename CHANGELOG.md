@@ -31,6 +31,14 @@ before upgrading. Update the CRDs and the operator before any manifest gets a
 - A rental of a versioned template starts only when the account-level env vars
   are exactly what the policy allows.
 - VastInstanceGroup: `status.updatedReplicas` and the phase `Updating`.
+- Client certificates for workers, off by default (chart value `enrollment`, role
+  setting `enrollment: true`). Each launch gets a one-time token and a
+  VastEnrollment record. A separate service issues and renews the certificate
+  through cert-manager, only for a rental the operator launched. The identity is
+  revoked before the rental is destroyed. This adds the CRD `vastenrollments`,
+  the metric `vastop_worker_certificate_expiry_timestamp_seconds` and the alert
+  `VastWorkerCertificateExpiring`.
+- `VastInstance.status.launchGeneration` counts the launches of an object.
 
 ### Changed
 

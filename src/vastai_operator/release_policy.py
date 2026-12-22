@@ -33,6 +33,8 @@ class RolePolicy:
     env_overrides: Mapping[str, frozenset[str]] = field(default_factory=dict)
     # Account-level env vars the role cannot work without.
     required_account_env: frozenset[str] = frozenset()
+    # Give every rental of the role a one-time token for a worker certificate.
+    enrollment: bool = False
 
     def problems(self, config: Mapping[str, Any]) -> list[str]:
         """What the policy forbids in a template; names keys, never values."""
@@ -111,12 +113,17 @@ def _role(name: str, value: Any) -> RolePolicy:
     where = f"roles.{name}"
     raw = _mapping(value, where, {
         "images", "onstart", "env", "onstartOverrides", "envOverrides", "requiredAccountEnv",
+        "enrollment",
     })
     images = _strings(raw.get("images"), f"{where}.images")
     if not images:
         raise ValueError(f"release policy: {where}.images must not be empty")
+    enrollment = raw.get("enrollment", False)
+    if not isinstance(enrollment, bool):
+        raise ValueError(f"release policy: {where}.enrollment must be true or false")
     return RolePolicy(
         images=images,
+        enrollment=enrollment,
         onstart=_strings(raw["onstart"], f"{where}.onstart") if "onstart" in raw else None,
         env=_strings(raw["env"], f"{where}.env") if "env" in raw else None,
         onstart_overrides=_strings(

@@ -88,3 +88,28 @@ subjects:
   - kind: ServiceAccount
     name: vastai-operator
     namespace: vastai-operator-system
+---
+# Worker certificates (opt-in). These two roles grant nothing by themselves;
+# deploy/enrollment.yaml binds them in the namespace vast-enrollment only.
+# The operator keeps the launch records but cannot write their status.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vastai-operator-enrollment-records
+rules:
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments]
+    verbs: [create, get, list, patch, delete]
+---
+# The enrollment service reads one record by name and writes its status.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vastai-operator-enrollment-service
+rules:
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments]
+    verbs: [get]
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments/status]
+    verbs: [patch]

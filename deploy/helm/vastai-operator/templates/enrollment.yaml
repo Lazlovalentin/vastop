@@ -1,0 +1,164 @@
+{{- with .Values.enrollment }}
+{{- if .enabled }}
+{{- $name := printf "%s-enrollment" (include "vastai-operator.fullname" $ | trunc 52 | trimSuffix "-") }}
+{{- if or (not $.Values.rbac.secretNamespaces) (has .namespace $.Values.rbac.secretNamespaces) }}
+{{- fail "enrollment needs rbac.secretNamespaces, without enrollment.namespace: otherwise the operator can read the CA key of the worker certificates" }}
+{{- end }}
+{{- if $.Values.rbac.create }}
+# The operator keeps the launch records. It cannot write their status, and it
+# has no other right in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-records
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments]
+    verbs: [create, get, list, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-records
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-records
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "vastai-operator.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+---
+# The service reads one record by name and writes its status. Its rights on
+# CertificateRequests belong to the PKI, next to the Issuer.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-service
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments]
+    verbs: [get]
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-service
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-service
+subjects:
+  - kind: ServiceAccount
+    name: {{ .serviceAccountName }}
+    namespace: {{ .namespace }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+  {{- with .service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .service.type }}
+  selector:
+    app.kubernetes.io/name: vastai-enrollment
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+spec:
+  replicas: {{ .replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vastai-enrollment
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vastai-enrollment
+        app.kubernetes.io/instance: {{ $.Release.Name }}
+    spec:
+      serviceAccountName: {{ .serviceAccountName }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vastai-enrollment
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+      containers:
+        - name: enrollment
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: [python, -m, vastai_operator.enrollment_service]
+          args: []
+          ports:
+            - name: https
+              containerPort: 8443
+          env:
+            - name: VAST_ENROLLMENT_NAMESPACE
+              value: {{ .namespace | quote }}
+            - name: VAST_ENROLLMENT_TRUST_DOMAIN
+              value: {{ required "enrollment.trustDomain is required" .trustDomain | quote }}
+            - name: VAST_ENROLLMENT_ISSUER
+              value: {{ .issuer | quote }}
+          readinessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+          livenessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: tls, mountPath: /etc/enrollment/tls, readOnly: true}
+            - {name: trust, mountPath: /etc/enrollment/trust, readOnly: true}
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ required "enrollment.tlsSecretName is required" .tlsSecretName }}
+        - name: trust
+          configMap:
+            name: {{ .trustConfigMapName }}
+{{- end }}
+{{- end }}

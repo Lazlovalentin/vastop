@@ -37,7 +37,7 @@ helm upgrade vastai-operator deploy/helm/vastai-operator -n vastai-operator-syst
 
 ## CRDs
 
-The six CRDs ship under `crds/`. Helm installs them on first `helm install`
+The seven CRDs ship under `crds/`. Helm installs them on first `helm install`
 but **does not upgrade them** on `helm upgrade` (standard Helm behaviour). When
 the CRD schema changes, re-apply manually:
 
@@ -63,6 +63,7 @@ kubectl apply -f deploy/crds/
 | `metrics.podMonitor.enabled` / `.labels` | `false` / `{}` | Scrape the operator; needs Prometheus Operator. |
 | `metrics.prometheusRule.enabled` / `.labels` | `false` / `{}` | Alert rules for Alertmanager. |
 | `metrics.prometheusRule.severity` | `{}` | Severity per alert name. |
+| `enrollment.enabled` | `false` | Client certificates for workers, see below. |
 | `createNamespace` | `false` | Prefer `--create-namespace`. |
 
 ## Template versions
@@ -81,6 +82,52 @@ releasePolicy:
       images: [registry.example.com/media-worker]
       requiredAccountEnv: [HF_TOKEN]
 ```
+
+## Worker certificates
+
+With `enrollment.enabled` a rental of a role with `enrollment: true` gets a
+one-time token. Its agent exchanges it for a client certificate
+`spiffe://<trustDomain>/worker/<rental id>/<generation>` and renews that
+certificate itself.
+
+```yaml
+rbac:
+  secretNamespaces: [production] # required, without the enrollment namespace
+enrollment:
+  enabled: true
+  url: https://enroll.example.com
+  trustDomain: gpu.example.com
+  tlsSecretName: enrollment-tls
+releasePolicy:
+  roles:
+    media-5090:
+      images: [registry.example.com/media-worker]
+      enrollment: true
+```
+
+Before you enable it, the namespace `vast-enrollment` must hold the cert-manager
+Issuer `gpu-worker` with its approval policy, the ServiceAccount `enrollment`
+with rights on CertificateRequests, the ConfigMap `gpu-worker-trust` (`ca.crt`)
+and the server certificate from `tlsSecretName`. Apply the CRDs by hand on an
+upgrade. A load balancer or tunnel in front of the Service must pass TLS through,
+because renewals authenticate with the client certificate.
+
+A running rental gets no certificate afterwards. Raise `releasePolicy.version` to
+replace the rentals. The service answers:
+
+| Call | Body | Answer |
+|------|------|--------|
+| `POST /v1/identity` | `launchId`, `token` | `identity`, the only URI the CSR may contain |
+| `POST /v1/enroll` | `launchId`, `token`, `csr` | `certificate` |
+| `POST /v1/renew` over mTLS | `launchId`, `csr` with a new key | `certificate` |
+
+After 202 or 503 repeat the same request, with the same CSR, when `Retry-After`
+has passed. Any 4xx is final. The rental finds `VASTOP_LAUNCH_ID`,
+`VASTOP_ENROLLMENT_URL` and `VASTOP_ENROLLMENT_TOKEN` in its env.
+
+To revoke an identity by hand, set `spec.revokedAt` of its VastEnrollment to the
+current time. This stops renewals; whoever accepts worker connections has to check
+the record too, because a certificate that was issued stays valid for up to 24 h.
 
 ## Alerts
 

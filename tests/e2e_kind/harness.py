@@ -134,6 +134,7 @@ class Cluster:
         config: dict[str, Any] | None = None,
         metrics: dict[str, Any] | None = None,
         release_policy: dict[str, Any] | None = None,
+        values: dict[str, Any] | None = None,
     ) -> None:
         """helm upgrade --install, replacing CRDs first like Flux CreateReplace.
 
@@ -142,6 +143,7 @@ class Cluster:
         reaches the real Vast.ai API with the key from that Secret.
         """
         self.apply_files(*sorted((chart / "crds").glob("*.yaml")), server_side=True)
+        extra_values = values or {}
         env = dict(extra_env or {})
         if api_key_secret is None:
             env.setdefault("VAST_URL", f"http://fakevast.{NAMESPACE}.svc:8080")
@@ -165,6 +167,7 @@ class Cluster:
             "extraEnv": [{"name": k, "value": v} for k, v in env.items()],
             **({"metrics": metrics} if metrics else {}),
             **({"releasePolicy": release_policy} if release_policy else {}),
+            **extra_values,
         }
         path = Path(os.environ.get("TMPDIR", "/tmp")) / "vastop-e2e-values.json"
         path.write_text(json.dumps(values))
