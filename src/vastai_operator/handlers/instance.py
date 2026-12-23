@@ -4,31 +4,36 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import kopf
 
-from .. import enrollment, operations, releases, surge
+from .. import enrollment, operations, releases, spend, surge
 from ..cloudflare import routes
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
-from ..launcher import LaunchError, LaunchResult, launch_instance, was_launched
+from ..launcher import LaunchError, LaunchResult, check_budget, launch_instance, was_launched
 from ..operations import Journal, OperationBlocked, OperationPending, Ref
 from ..problems import (
     INSTANCE_TERMINATED,
     OPERATION_BLOCKED,
     RENTAL_EXPIRED,
+    SPEND_LIMIT_REACHED,
     WORKER_UNHEALTHY,
     current_problems,
 )
 from ..releases import TemplateUnresolved, launch_request
 from ..resolver import (
+    OrderPick,
     TemplateSpec,
     fetch_template,
     is_versioned,
     resolve_api_key,
 )
+from ..spend import LaunchHeld, SpendLimitReached
 from ..timeutils import seconds_since
 from ..vast_client import InstanceState, NotOwnedError, VastAPIError, VastClient
 
@@ -64,6 +69,9 @@ _log = logging.getLogger(__name__)
 
 REASON_EXPIRY = "Expiry"
 REASON_BLUE_GREEN = "BlueGreen"
+# A refused launch is tried again at least once in this time; a refusal that is
+# older belongs to a launch nobody wants any more. VastAlert writes some too.
+SPEND_LIMIT_STALE_SECONDS = max(180.0, 3 * CONFIG.sync_interval_seconds)
 
 
 @dataclass(frozen=True)
@@ -75,6 +83,8 @@ class Replacement:
     message: str
     # False for a changed manifest: a rental that already runs it is kept.
     always: bool = True
+    # What a refused launch means for the worker; put before the refusal.
+    at_stake: str = ""
 
 
 class SameLaunchError(Exception):
@@ -178,18 +188,23 @@ async def _launch_and_patch(
     *,
     avoid_offers: set[int] | frozenset[int] = frozenset(),
     template: TemplateSpec | None = None,
+    offers: list[OrderPick] | None = None,
 ) -> LaunchResult:
     patch.status["phase"] = "Resolving"
     # In a group, stay off the offers and hosts the sibling replicas hold.
     sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
     try:
-        result = await launch_instance(
-            spec, ref.namespace, journal=Journal(ref, operations.SERVING, status),
-            exclude_offers=sibling_offers, avoid_offers=avoid_offers,
-            exclude_hosts=sibling_hosts, template=template,
-        )
+        with _refusal_shown(status, patch, ref):
+            result = await launch_instance(
+                spec, ref.namespace, journal=Journal(ref, operations.SERVING, status),
+                exclude_offers=sibling_offers, avoid_offers=avoid_offers,
+                exclude_hosts=sibling_hosts, template=template, offers=offers,
+            )
     except LaunchError as exc:
         raise kopf.TemporaryError(str(exc), delay=60) from exc
+    except SpendLimitReached as exc:
+        patch.status["message"] = f"Not launched: {exc}"
+        raise
 
     patch.status.update(
         operations.serving_status(
@@ -376,6 +391,27 @@ async def _check_launchable(
     return await releases.prepare(client, spec, Journal(ref, operations.SERVING, status))
 
 
+@contextmanager
+def _refusal_shown(
+    status: dict[str, Any], patch: kopf.Patch, ref: Ref, at_stake: str = ""
+) -> Iterator[None]:
+    """A launch refused by a spend limit is a problem of this VastInstance."""
+    try:
+        yield
+    except SpendLimitReached as exc:
+        patch.status["spendLimit"] = spend.refusal_status(exc, at_stake)
+        _note_events(status, patch, ref)
+        raise
+
+
+async def _check_budget(
+    client: VastClient, spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, ref: Ref
+) -> list[OrderPick] | None:
+    """The last check before a destroy: a refusal must not cost the rental."""
+    with _refusal_shown(status, patch, ref, "The rental is kept instead of replaced: "):
+        return await check_budget(client, spec, Journal(ref, operations.SERVING, status))
+
+
 def _observe_only_lifted(diff: kopf.Diff) -> bool:
     return any(
         tuple(d.field) == ("spec", "managementPolicy") and d.old == operations.OBSERVE_ONLY
@@ -410,12 +446,15 @@ async def _replace_after_ref_change(
 
     template = await _check_launchable(client, spec, status, ref)
     await _refuse_same_launch(client, spec, status, template)
+    offers = await _check_budget(client, spec, status, patch, ref)
     await client.destroy_instance(int(status["instanceId"]))
     patch.status["instanceId"] = None
     patch.status["phase"] = "Resolving"
     patch.status["message"] = "Recreating after ref change"
     try:
-        await _launch_and_patch(spec, status, patch, ref, logger, template=template)
+        await _launch_and_patch(
+            spec, status, patch, ref, logger, template=template, offers=offers
+        )
     except kopf.TemporaryError as exc:
         # The old rental is already destroyed. Raising would make kopf replay
         # this same diff later, by which time the sync timer has relaunched --
@@ -543,6 +582,8 @@ async def sync_status(
             # Raising would hold back the next ticks, which mirror the rental.
             # status.templateLookup says when to search again.
             logger.warning("Launch postponed: %s", exc)
+        except LaunchHeld as exc:
+            logger.warning("Nothing launched: %s", exc)
 
 
 async def _reconcile_identities(
@@ -567,6 +608,9 @@ async def _sync(
     ref: Ref,
     logger: logging.Logger,
 ) -> None:
+    refused = seconds_since((status.get("spendLimit") or {}).get("refusedAt"))
+    if refused is not None and refused > SPEND_LIMIT_STALE_SECONDS:
+        patch.status["spendLimit"] = None
     if operations.observe_only(spec):
         await _observe(spec, status, patch, _client_for(spec, ref))
         _note_events(status, patch, ref)
@@ -597,7 +641,7 @@ async def _sync(
         try:
             await _recreate_after_drift(spec, status, patch, ref, logger)
             return
-        except TemplateUnresolved as exc:
+        except (TemplateUnresolved, LaunchHeld) as exc:
             logger.warning("Keeping instance %s: %s", instance_id, exc)
         except SameLaunchError as exc:
             _keep_rental(patch, exc, logger)
@@ -822,6 +866,7 @@ async def _recreate_after_drift(
     client = _client_for(spec, ref)
     template = await _check_launchable(client, spec, status, ref)
     await _refuse_same_launch(client, spec, status, template)
+    offers = await _check_budget(client, spec, status, patch, ref)
     try:
         await client.destroy_instance(instance_id)
     except VastAPIError as exc:
@@ -833,7 +878,9 @@ async def _recreate_after_drift(
     patch.status["instanceId"] = None
     patch.status["phase"] = "Resolving"
     patch.status["message"] = "Recreating after VastTemplate update"
-    await _launch_and_patch(spec, status, patch, ref, logger, template=template)
+    await _launch_and_patch(
+        spec, status, patch, ref, logger, template=template, offers=offers
+    )
 
 
 async def _rental_gone(
@@ -911,14 +958,18 @@ def _note_events(status: dict[str, Any], patch: kopf.Patch, ref: Ref) -> None:
     """
     now = {**status, **patch.status}
     before, after = current_problems(status), current_problems(now)
-    events = sorted(after - before)
+    events = after - before
     if WORKER_UNHEALTHY in before and now.get("workerHealthy"):
-        events.append("WorkerHealthy")
+        events.add("WorkerHealthy")
+    # A refused launch can call this twice in one tick.
+    stored, stamps = status.get("lastEvents") or {}, patch.status.get("lastEvents") or {}
+    events -= {event for event in stamps if stamps[event] != stored.get(event)}
     if not events:
         return
     stamp = dt.datetime.now(dt.UTC).isoformat()
     patch.status["lastEvents"] = {
-        **(status.get("lastEvents") or {}),
+        **stored,
+        **stamps,
         **dict.fromkeys(events, stamp),
     }
     target: Any = {
@@ -926,10 +977,12 @@ def _note_events(status: dict[str, Any], patch: kopf.Patch, ref: Ref) -> None:
         "kind": "VastInstance",
         "metadata": {"namespace": ref.namespace, "name": ref.name, "uid": ref.uid},
     }
-    for event in events:
+    for event in sorted(events):
         detail = now.get("workerHealthMessage" if event.startswith("Worker") else "message")
         if event == OPERATION_BLOCKED:
             detail = now.get("operationBlocked")
+        if event == SPEND_LIMIT_REACHED:
+            detail = now["spendLimit"]["message"]
         kopf.event(
             target,
             type="Normal" if event == "WorkerHealthy" else "Warning",
@@ -971,9 +1024,10 @@ async def _restart(
         return
 
     logger.warning("Restarting VastInstance: %s", reason)
-    template = None
+    template = offers = None
     if client is not None and destroy_id is not None:
         template = await _check_launchable(client, spec, status, ref)
+        offers = await _check_budget(client, spec, status, patch, ref)
         try:
             await client.destroy_instance(destroy_id)
         except VastAPIError as exc:
@@ -989,7 +1043,8 @@ async def _restart(
     patch.status["lastRestartReason"] = reason
     # The machine that just failed us is not a good place for the next rental.
     await _launch_and_patch(
-        spec, status, patch, ref, logger, avoid_offers=_rented_offers(status), template=template
+        spec, status, patch, ref, logger, avoid_offers=_rented_offers(status),
+        template=template, offers=offers,
     )
 
 
@@ -1081,12 +1136,13 @@ async def _start_replacement(
             await _refuse_same_launch(client, spec, status, template)
     try:
         sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
-        result = await launch_instance(
-            spec, ref.namespace, journal=journal, template=template,
-            exclude_offers=_rented_offers(status) | sibling_offers
-            | {int(o) for o in status.get("replacementFailedOffers") or []},
-            exclude_hosts=sibling_hosts,
-        )
+        with _refusal_shown(status, patch, ref, plan.at_stake):
+            result = await launch_instance(
+                spec, ref.namespace, journal=journal, template=template,
+                exclude_offers=_rented_offers(status) | sibling_offers
+                | {int(o) for o in status.get("replacementFailedOffers") or []},
+                exclude_hosts=sibling_hosts,
+            )
     except LaunchError as exc:
         raise kopf.TemporaryError(f"Replacement launch failed: {exc}", delay=60) from exc
 
@@ -1137,10 +1193,19 @@ async def _maybe_rollover(
         "Rental %s expires in %.0fs (<= %ds); launching replacement",
         state.id, remaining, cfg.before_expiry_seconds,
     )
-    await _gated_replacement(
-        spec, status, patch, ref,
-        Replacement(REASON_EXPIRY, cfg.require_healthy, "Rollover in progress"),
-    )
+    ends = dt.datetime.fromtimestamp(state.end_date, tz=dt.UTC).isoformat(timespec="minutes")
+    try:
+        await _gated_replacement(
+            spec, status, patch, ref,
+            Replacement(
+                REASON_EXPIRY, cfg.require_healthy, "Rollover in progress",
+                at_stake=f"The rental ends at {ends} and its worker is lost then, "
+                         "because no replacement may be rented: ",
+            ),
+        )
+    except SpendLimitReached as exc:
+        logger.error("Rental %s ends at %s without a replacement: %s", state.id, ends, exc)
+        patch.status["replacementWait"] = f"Rental ends at {ends}, no replacement: {exc}"
 
 
 async def _gated_replacement(

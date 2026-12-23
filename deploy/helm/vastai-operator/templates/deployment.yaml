@@ -63,6 +63,11 @@ spec:
             - name: VAST_CLOUDFLARE
               value: {{ include "vastai-operator.cloudflare" . | quote }}
             {{- end }}
+            {{- $ceiling := .Values.config.maxHourlyCostUSD }}
+            {{- if and (not (kindIs "invalid" $ceiling)) (ne (toString $ceiling) "") }}
+            - name: VAST_MAX_HOURLY_COST_USD
+              value: {{ $ceiling | quote }}
+            {{- end }}
             {{- if .Values.config.searchTimeoutSeconds }}
             - name: VAST_SEARCH_TIMEOUT
               value: {{ .Values.config.searchTimeoutSeconds | quote }}

@@ -45,6 +45,7 @@ class SurgeConfig:
     group: str
     max_surge: int
     spread_by: tuple[str, ...] = ()
+    max_hourly_cost: float | None = None  # see spend.py
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any]) -> SurgeConfig | None:
@@ -52,10 +53,12 @@ class SurgeConfig:
         group = raw.get("group")
         if not group:
             return None
+        ceiling = raw.get("maxHourlyCostUSD")
         return cls(
             group=str(group),
             max_surge=max(1, int(raw.get("maxSurge", 1))),
             spread_by=tuple(raw.get("spreadBy") or ()),
+            max_hourly_cost=None if ceiling is None else float(ceiling),
         )
 
 
@@ -68,6 +71,19 @@ def _list_siblings(namespace: str, group: str) -> list[dict[str, Any]]:
         label_selector=f"{LABEL}={group}",
     )
     return list(cast(dict[str, Any], resp).get("items", []))
+
+
+def members(namespace: str, group: str) -> tuple[set[str], set[int]]:
+    """UIDs of the children and the rentals their status records."""
+    children = _list_siblings(namespace, group)
+    recorded = {
+        int(status[key])
+        for child in children
+        if (status := child.get("status") or {})
+        for key in ("instanceId", "rolloverInstanceId")
+        if status.get(key)
+    }
+    return {str(child["metadata"].get("uid")) for child in children}, recorded
 
 
 def acquire(

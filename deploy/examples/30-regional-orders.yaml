@@ -63,6 +63,7 @@ metadata:
 spec:
   replicas: 2
   maxSurge: 1          # at most one extra rental during a blue-green update
+  maxHourlyCostUSD: 3  # for the whole group, with room for that extra rental
   templateRef: {name: worker}
   orderRef: {name: rtx5090-us-east}
   instanceTemplate:

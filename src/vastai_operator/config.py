@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -26,6 +27,11 @@ def _preserve_templates() -> bool:
     if mode not in ("preserve", "manage"):
         raise ValueError("VAST_TEMPLATE_MODE must be preserve or manage")
     return mode == "preserve"
+
+
+def _max_hourly_cost() -> float | None:
+    raw = os.getenv("VAST_MAX_HOURLY_COST_USD", "").strip()
+    return float(raw) if raw else None
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,8 @@ class OperatorConfig:
     lease_renew_deadline_seconds: float = 20.0
     lease_retry_seconds: float = 5.0
     default_api_key_env: str = "VAST_API_KEY"
+    # Ceiling on what all rentals of an account cost per hour; None = no limit.
+    max_hourly_cost_usd: float | None = None
     # CI owns the templates on Vast.ai: never create, change or delete one,
     # also not for a VastTemplate that is edited, retired or deleted.
     preserve_templates: bool = True
@@ -71,7 +79,10 @@ class OperatorConfig:
     cloudflare_token_env: str = "CLOUDFLARE_API_TOKEN"
 
     def __post_init__(self) -> None:
-        """A half configured enrollment must not start."""
+        """A half configured enrollment or a meaningless limit must not start."""
+        limit = self.max_hourly_cost_usd
+        if limit is not None and not (math.isfinite(limit) and limit > 0):
+            raise ValueError("VAST_MAX_HOURLY_COST_USD must be above 0; empty turns it off")
         if self.enrollment_url and not re.fullmatch(r"https://[^\s'\"\\]+", self.enrollment_url):
             raise ValueError("VAST_ENROLLMENT_URL must be an https URL")
         if not 600 <= self.enrollment_ttl_seconds <= 86400:
@@ -93,6 +104,7 @@ class OperatorConfig:
             health_probe_seconds=float(os.getenv("VAST_HEALTH_PROBE_INTERVAL", "24")),
             template_verify_seconds=float(os.getenv("VAST_TEMPLATE_VERIFY_INTERVAL", "600")),
             create_settle_seconds=float(os.getenv("VAST_CREATE_SETTLE_SECONDS", "180")),
+            max_hourly_cost_usd=_max_hourly_cost(),
             lease_namespace=_lease_namespace(),
             lease_name=os.getenv("VAST_LEASE_NAME", "vastai-operator"),
             lease_duration_seconds=float(os.getenv("VAST_LEASE_DURATION", "30")),

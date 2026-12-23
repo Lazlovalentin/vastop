@@ -92,6 +92,9 @@ spec:
                       items:
                         type: string
                         enum: [machineId, hostId]
+                    maxHourlyCostUSD:
+                      type: number
+                      description: The group's spec.maxHourlyCostUSD.
                 envOverrides:
                   type: object
                   additionalProperties:
@@ -273,6 +276,18 @@ spec:
                   description: |
                     Set while rentals with this object's label exist that the
                     status does not know. No new rental until they are gone.
+                spendLimit:
+                  type: object
+                  nullable: true
+                  description: |
+                    Set while a launch is refused because it would exceed the
+                    group's maxHourlyCostUSD or the operator's limit for the
+                    account. It is tried again until there is room.
+                  properties:
+                    message:
+                      type: string
+                    refusedAt:
+                      type: string
                 unrecordedRentals:
                   type: array
                   nullable: true

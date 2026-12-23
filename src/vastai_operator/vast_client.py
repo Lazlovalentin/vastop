@@ -426,6 +426,11 @@ class VastClient:
                 self._once = self._sdk
         return self._once
 
+    @property
+    def account_key(self) -> str:
+        """Tells the accounts apart in process memory; never log it."""
+        return self._api_key
+
     async def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await asyncio.to_thread(fn, *args, **kwargs)
 

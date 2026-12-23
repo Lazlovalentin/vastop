@@ -55,6 +55,7 @@ kubectl apply -f deploy/crds/
 | `config.healthProbeIntervalSeconds` | `24` | `VAST_HEALTH_PROBE_INTERVAL` (5 probes / 2 min). |
 | `config.searchTimeoutSeconds` | `""` | `VAST_SEARCH_TIMEOUT` (empty = operator default). |
 | `config.orderRefreshSeconds` | `""` | `VAST_ORDER_REFRESH` (empty = operator default). |
+| `config.maxHourlyCostUSD` | `""` | `VAST_MAX_HOURLY_COST_USD`, see [Spend limits](#spend-limits) (empty = no limit). |
 | `vastApiKey.create` / `.value` | `false` / `""` | Chart-rendered Secret. |
 | `vastApiKey.existingSecret` | `""` | Reference a pre-existing Secret. |
 | `serviceAccount.create` | `true` | |
@@ -82,6 +83,35 @@ releasePolicy:
       images: [registry.example.com/media-worker]
       requiredAccountEnv: [HF_TOKEN]
 ```
+
+## Spend limits
+
+Two ceilings on the hourly cost, both off by default:
+
+- `config.maxHourlyCostUSD` counts every rental of the Vast.ai account, also
+  those the operator does not manage. With several API keys
+  (`apiKeySecretRef`) it applies to each account on its own, not to their sum.
+- `spec.maxHourlyCostUSD` of a `VastInstanceGroup` counts its replicas and
+  their replacements.
+
+A launch that would exceed one is refused before Vast.ai is asked. It shows in
+`status.spendLimit`, raises `VastSpendLimitReached` and is tried again about
+once a minute. Cheaper offers of the order that fit are used instead.
+
+- **No rental is destroyed for a limit**, also not when you lower it below what
+  runs now.
+- A restart or recreate is checked before the old rental is destroyed, and the
+  old one does not count. It works at a full budget, and always if the new
+  rental costs no more than the old one. If the order has no offer at all, a
+  limit also makes it keep the old rental.
+- **Blue-green updates and pre-expiry rollovers rent a second machine for a
+  while**, and both count. Without room the serving rental stays and the
+  replacement waits. A rental that then reaches its end date is gone. Leave room
+  for one more machine (`maxSurge` more in a group).
+- The price of an offer is compared; for an interruptible one that is the bid.
+  Running rentals can cost slightly more, so a limit gives way by 2 %.
+- Stopped rentals count at their full price: they can resume.
+- If the rentals cannot be listed or one has no price, nothing is launched.
 
 ## Worker certificates
 

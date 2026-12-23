@@ -10,7 +10,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from . import enrollment, releases
+import kopf
+
+from . import enrollment, releases, spend, surge
 from .leadership import NotSentError
 from .operations import Journal, rental_record
 from .resolver import (
@@ -61,6 +63,35 @@ def _merge_env(template: TemplateSpec, spec: dict[str, Any]) -> dict[str, str]:
     return merged
 
 
+async def check_budget(
+    client: VastClient, spec: dict[str, Any], journal: Journal
+) -> list[OrderPick] | None:
+    """Before a rental is destroyed to replace it: would the new one fit?
+
+    Returns the offers that do, for :func:`launch_instance`, and holds the room
+    for them. None without a limit. The offer of the old rental comes last: a
+    group pins it, and it has usually left the Order.
+    """
+    budget = await spend.open_budget(client, spec, journal)
+    if not budget.limits:
+        return None
+    ref, order_ref, seen = journal.ref, spec["orderRef"], journal.seen.get("offerId")
+    offers, hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
+    try:
+        candidates = fetch_order_candidates(
+            ref.namespace, order_ref["name"], offer_id=order_ref.get("offerId"),
+            exclude=offers, avoid=set() if seen is None else {int(seen)}, exclude_hosts=hosts,
+        )
+    except kopf.TemporaryError as exc:
+        # Nothing to launch from, so nothing is given up for it either.
+        raise spend.LaunchHeld(f"keeping the rental: {exc}", delay=60) from exc
+    fitting = [pick for pick in candidates if budget.fits(pick)][:MAX_OFFER_ATTEMPTS]
+    if not fitting and budget.refusal:
+        raise budget.refusal
+    budget.reserve(fitting)
+    return fitting
+
+
 async def launch_instance(
     spec: dict[str, Any],
     namespace: str,
@@ -70,6 +101,7 @@ async def launch_instance(
     avoid_offers: set[int] | frozenset[int] = frozenset(),
     exclude_hosts: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
     template: TemplateSpec | None = None,
+    offers: list[OrderPick] | None = None,
 ) -> LaunchResult:
     """Resolve refs, pick the cheapest usable offer, create the Vast.ai instance.
 
@@ -81,7 +113,12 @@ async def launch_instance(
     once: after a 5xx or a timeout the rental may exist, and trying another
     offer could pay for two.
 
-    ``template`` is what :func:`releases.prepare` confirmed a moment ago.
+    An offer that does not fit a spend limit is skipped without asking
+    Vast.ai and does not count as an attempt: offers are ranked by placement
+    first, so a later one can be cheaper.
+
+    ``template`` is what :func:`releases.prepare` confirmed a moment ago,
+    ``offers`` what :func:`check_budget` did.
 
     ``journal`` stores the intent before each create, so a launch whose
     result got lost is found again instead of being repeated.
@@ -104,30 +141,39 @@ async def launch_instance(
         logger.warning("Launching despite template policy: %s", "; ".join(refused))
     # offerId pins a specific offer (VastInstanceGroup spreads replicas across
     # distinct offers); absent → cheapest first.
-    candidates = fetch_order_candidates(
+    candidates = offers or fetch_order_candidates(
         namespace, order_ref["name"], offer_id=order_ref.get("offerId"),
         exclude=set(exclude_offers), avoid=set(avoid_offers), exclude_hosts=set(exclude_hosts),
     )
 
     await journal.open(client)
+    budget = await spend.open_budget(client, spec, journal)
     refusals: list[str] = []
-    for pick in candidates[:MAX_OFFER_ATTEMPTS]:
+    for pick in candidates:
+        if len(refusals) == MAX_OFFER_ATTEMPTS:
+            break
+        if not budget.claim(pick):
+            continue
         label = await journal.begin(rental_record(template, pick))
+        budget.sending(label)
         try:
             injected = await _launch_env(template, journal, label)
             instance_id = await _create(client, template, spec, pick, label, injected)
         except (NotSentError, enrollment.EnrollmentError):
+            budget.not_rented()
             await journal.not_sent()
             raise
         except VastAPIError as exc:
             if not exc.rejected:
                 raise LaunchError(f"Vast.ai create failed: {exc}") from exc
+            budget.not_rented()
             await journal.rejected()
             if template.enroll:
                 await enrollment.discard(label.rsplit("/", 1)[-1])
             logger.warning("Offer %s refused (%s); trying the next one", pick.offer_id, exc)
             refusals.append(f"offer {pick.offer_id}: {exc}")
             continue
+        budget.confirmed()
         logger.info(
             "Launched VastInstance ns=%s template=%s order=%s offer=%s id=%s",
             namespace,
@@ -142,6 +188,10 @@ async def launch_instance(
             template=template,
             order=pick,
         )
+    if budget.refusal:
+        if not refusals:
+            raise budget.refusal
+        refusals.append(str(budget.refusal))
     raise LaunchError("Vast.ai create failed: " + "; ".join(refusals))
 
 

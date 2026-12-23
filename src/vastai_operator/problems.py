@@ -17,6 +17,7 @@ INSTANCE_FAILED = "InstanceFailed"
 INSTANCE_STOPPED = "InstanceStopped"
 WORKER_UNHEALTHY = "WorkerUnhealthy"
 OPERATION_BLOCKED = "OperationBlocked"
+SPEND_LIMIT_REACHED = "SpendLimitReached"
 
 PROBLEMS = (
     INSTANCE_TERMINATED,
@@ -25,6 +26,7 @@ PROBLEMS = (
     INSTANCE_STOPPED,
     WORKER_UNHEALTHY,
     OPERATION_BLOCKED,
+    SPEND_LIMIT_REACHED,
 )
 
 # Vast.ai may drop a rental shortly before its end date.
@@ -53,8 +55,10 @@ def lost_rental(status: dict[str, Any]) -> str:
 
 
 def current_problems(status: dict[str, Any]) -> set[str]:
-    """The rental has at most one problem; a blocked operation comes on top."""
+    """The rental has at most one problem; what keeps launches back comes on top."""
     problems = {OPERATION_BLOCKED} if status.get("operationBlocked") else set()
+    if status.get("spendLimit"):
+        problems.add(SPEND_LIMIT_REACHED)
     rental = _rental_problem(status)
     if rental:
         problems.add(rental)
