@@ -102,7 +102,7 @@ def _start(base: str, agent: Agent, launch: str, worker: str = "") -> tuple[int,
     context = ssl.create_default_context(cafile=str(agent.folder / "server-ca.crt"))
     context.load_cert_chain(agent.folder / "worker.crt", agent.folder / "worker.key")
     port = urlsplit(base).port or 0
-    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=20)
+    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=90)
     try:
         body = {"workerId": worker or agent.launch_id, "launchId": launch}
         connection.request("POST", "/v1/connector/start", json.dumps(body))

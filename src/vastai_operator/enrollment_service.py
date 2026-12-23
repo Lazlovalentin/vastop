@@ -103,6 +103,20 @@ def _csr_digest(csr: x509.CertificateSigningRequest) -> str:
     return hashlib.sha256(csr.public_bytes(Encoding.DER)).hexdigest()
 
 
+def certificate_digest(der: bytes) -> str:
+    """How the record of a launch names a certificate."""
+    return hashlib.sha256(der).hexdigest()
+
+
+def is_latest_certificate(record: dict[str, Any], digest: str) -> bool:
+    """The latest certificate, or the one before it: the worker may not have got the answer."""
+    status = record.get("status") or {}
+    return digest in (
+        (status.get("certificate") or {}).get("sha256"),
+        (status.get("request") or {}).get("credential"),
+    )
+
+
 class Enrollment:
     """The rules, without HTTP. ``api`` is a CustomObjectsApi."""
 
@@ -124,7 +138,7 @@ class Enrollment:
 
     def renew(self, launch_id: str, certificate: bytes, csr: str) -> str:
         """``certificate`` is the DER of the client certificate that TLS verified."""
-        credential = hashlib.sha256(certificate).hexdigest()
+        credential = certificate_digest(certificate)
         old_key = x509.load_der_x509_certificate(certificate).public_key()
         return self._issue(
             lambda: self._certificate_record(launch_id, credential), credential, csr, old_key
@@ -155,12 +169,7 @@ class Enrollment:
     def _certificate_record(self, launch_id: str, credential: str) -> dict[str, Any]:
         """The latest certificate, or the one before it whose renewal is under way."""
         record = self._read(launch_id)
-        status = (record or {}).get("status") or {}
-        known = (
-            (status.get("certificate") or {}).get("sha256"),
-            (status.get("request") or {}).get("credential"),
-        )
-        if record is None or credential not in known:
+        if record is None or not is_latest_certificate(record, credential):
             raise Answer(401, "not the latest certificate of this launch")
         return self._usable(record)
 
@@ -319,7 +328,7 @@ class Enrollment:
         """Before the certificate leaves: this write fails if it was revoked."""
         issued = {
             "identity": claim.identity,
-            "sha256": hashlib.sha256(certificate.public_bytes(Encoding.DER)).hexdigest(),
+            "sha256": certificate_digest(certificate.public_bytes(Encoding.DER)),
             "notAfter": certificate.not_valid_after_utc.isoformat(),
         }
         if (claim.record.get("status") or {}).get("certificate") == issued:

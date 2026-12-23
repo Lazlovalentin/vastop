@@ -9,7 +9,9 @@ handlers, no access to Secrets.
 
 ``workerId`` is the name of the VastEnrollment, ``launchId`` a new random UUID for
 every call. The client certificate says which rental asks, the VastEnrollment
-whether it is still active, the VastTunnel which tunnel it has. The token is read
+whether it is still active and has no newer certificate, the VastTunnel which
+tunnel it has. That object lives in the namespace of the workload, so the tunnel
+must also carry the name of the rental's route at Cloudflare. The token is read
 from Cloudflare for every call and stored nowhere.
 
 A launch ID is spent by creating a VastConnectorLaunch with a name made from it.
@@ -43,10 +45,20 @@ from kubernetes import config
 
 from .. import enrollment
 from ..config import CONFIG, OperatorConfig
-from ..enrollment_service import LAUNCH_LABEL, Answer, Files, Handler, Server, strings
+from ..enrollment_service import (
+    LAUNCH_LABEL,
+    Answer,
+    Files,
+    Handler,
+    Server,
+    certificate_digest,
+    is_latest_certificate,
+    strings,
+)
 from ..timeutils import seconds_since
 from .api import CloudflareApi, CloudflareError, NoAnswerInTimeError, RateLimitedError
 from .routes import PLURAL, active, tunnel_spec
+from .tunnels import route_name
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +68,7 @@ FILES = Files(
     Path("/etc/broker/trust/ca.crt"),
 )
 LAUNCHES = "vastconnectorlaunches"
-CLOUDFLARE_TIMEOUT_SECONDS = 8.0
+CLOUDFLARE_TIMEOUT_SECONDS = 8.0  # for each of the two calls
 # Between two questions to Cloudflare for the same rental, in one replica.
 SPACING_SECONDS = 5.0
 # Tokens per rental: seconds and how many. cloudflared reconnects by itself, so
@@ -88,10 +100,11 @@ class Broker:
 
     def start(self, certificate: bytes, worker_id: str, launch_id: str) -> dict[str, str]:
         """``certificate`` is the DER of the client certificate that TLS verified."""
-        rental, generation = self._identity(certificate)
+        identity = *self._identity(certificate), certificate_digest(certificate)
+        rental = identity[0]
         if not _LAUNCH_ID.fullmatch(launch_id):
             raise Answer(400, "launchId must be a lowercase UUID")
-        record = self._record(worker_id, rental, generation)
+        record = self._record(worker_id, *identity)
         account, tunnel_id = self._tunnel(record)
         name = f"{worker_id}-{launch_id}"
         issued = self._issued(worker_id)
@@ -99,12 +112,12 @@ class Broker:
             raise _spent()
         _check_limits(issued, 1)
         self._space_out(rental)
-        token = self._token(rental, account, tunnel_id)
+        token = self._token(record, account, tunnel_id)
         self._spend(name, launch_id, record, tunnel_id)
         # Two replicas may both have seen room for one more.
         _check_limits(self._issued(worker_id), 0)
         # Cloudflare took its time; meanwhile the rental may have been given up.
-        if self._tunnel(self._record(worker_id, rental, generation)) != (account, tunnel_id):
+        if self._tunnel(self._record(worker_id, *identity)) != (account, tunnel_id):
             raise Answer(503, "the tunnel changed meanwhile", 5)
         logger.info(
             "Worker %s: gave the connector token of tunnel %s to launch %s of rental %s",
@@ -145,12 +158,14 @@ class Broker:
             raise
         return found
 
-    def _record(self, worker_id: str, rental: int, generation: int) -> Object:
+    def _record(self, worker_id: str, rental: int, generation: int, digest: str) -> Object:
         known = _WORKER_ID.fullmatch(worker_id)
         record = self._read(self._records, worker_id) if known else None
         spec = (record or {}).get("spec", {})
         if record is None or (spec.get("rentalId"), spec["generation"]) != (rental, generation):
             raise Answer(403, "the certificate does not belong to this worker")
+        if not is_latest_certificate(record, digest):
+            raise Answer(401, "not the latest certificate of this worker")
         if not active(record) or record["metadata"].get("deletionTimestamp"):
             raise Answer(403, "the rental is not active or has no route")
         return record
@@ -195,9 +210,14 @@ class Broker:
         if wait > 0:
             raise Answer(429, "too many starts", _whole(wait))
 
-    def _token(self, rental: int, account: str, tunnel_id: str) -> str:
+    def _token(self, record: Object, account: str, tunnel_id: str) -> str:
+        rental = record["spec"]["rentalId"]
         try:
-            return self._cf.connector_token(account, tunnel_id).value
+            tunnel = self._cf.get_tunnel(account, tunnel_id)
+            if tunnel and tunnel.name == route_name(record):
+                return self._cf.connector_token(account, tunnel_id).value
+            logger.error("Rental %s: tunnel %s is not the one of its route", rental, tunnel_id)
+            answer = Answer(403, "the tunnel does not belong to this worker")
         except CloudflareError as exc:
             logger.error("Rental %s: %s", rental, exc)
             if isinstance(exc, RateLimitedError):

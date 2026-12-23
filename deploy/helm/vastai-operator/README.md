@@ -270,11 +270,16 @@ you create it. A load balancer in front of the Service must pass TLS through.
 | 429 | More than 5 starts in 10 minutes or 50 in a day, or calls within 5 seconds | Calls again after `Retry-After` |
 | 502, 503, 504 | Cloudflare or Kubernetes failed | Calls again after `Retry-After` |
 | 409 | This `launchId` was used before | Calls again with a new one |
-| 400, 401, 403 | Bad request, no valid certificate, or the rental is not active | Does not repeat it |
+| 401 | No valid certificate, or a newer one was issued | Calls again with its latest certificate |
+| 400, 403 | Bad request, the rental is not active, or the tunnel is not its own | Does not repeat it |
 
 Every token that was given out has a VastConnectorLaunch, which holds no secret
 and goes away with the VastEnrollment. A lost answer is not repeated: the next
 call takes a new `launchId`, and so does a restart of `cloudflared`.
+
+Before it reads a token the broker compares the name of the tunnel at Cloudflare
+with the route of the rental, because the VastTunnel lives in the namespace of the
+workload and its status may have been changed there.
 
 ```bash
 kubectl get vastconnectorlaunches -n vast-enrollment

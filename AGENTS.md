@@ -407,6 +407,9 @@ required before changing behavior:
     token over mTLS. It uses the HTTPS server of `enrollment_service.py`, writes
     only create-only `VastConnectorLaunch` objects, and spends a launch id after
     Cloudflare answered and before the token is sent. Keep that order.
+    Do not trust the status of a VastTunnel: it lives in the namespace of the
+    workload, so the broker compares the name of the tunnel at Cloudflare with the
+    route in the VastEnrollment. Only the latest certificate of a worker counts.
 
 5h. **`placement.py`** — kopf-free region/country/subdivision rules for
     `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`

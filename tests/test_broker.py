@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
 import http.client
 import json
 import logging
@@ -122,7 +123,15 @@ class Place:
         path = self.folder / f"{uuid.uuid4()}.pem"
         write_key(path, key)
         path.write_bytes(path.read_bytes() + cert.public_bytes(PEM))
+        self.latest(cert, names[0] if names else uri(RENTAL))
         return path
+
+    def latest(self, cert: x509.Certificate, name: x509.GeneralName) -> None:
+        """What the enrollment service stores with the certificate that it has issued."""
+        for (plural, _), obj in self.k8s.objects.items():
+            if plural == ENROLLMENTS and f"/worker/{obj['spec']['rentalId']}/" in str(name.value):
+                der = cert.public_bytes(serialization.Encoding.DER)
+                obj["status"] = {"certificate": {"sha256": hashlib.sha256(der).hexdigest()}}
 
     def connect(self, client: Path | None, server: Server | None = None) -> Any:
         context = ssl.create_default_context(cafile=str(self.folder / "server-ca.crt"))
@@ -359,6 +368,43 @@ def test_another_rentals_tunnel(place: Place) -> None:
     assert not [call for call in place.cf.calls if other in call]
 
 
+def test_superseded_certificate(place: Place) -> None:
+    place.rental()
+    old, new = place.certificate(), place.certificate()
+    assert place.start(client=old)[0] == 401
+    assert not place.cf.calls
+    assert place.start(client=new)[0] == 200
+
+
+def test_certificate_whose_renewal_may_be_lost(place: Place) -> None:
+    """The worker has only the old one until it gets the answer to its renewal."""
+    place.rental()
+    old = place.certificate()
+    status = place.k8s.objects[(ENROLLMENTS, WORKER)]["status"]
+    credential = status["certificate"]["sha256"]
+    place.certificate()
+    place.k8s.objects[(ENROLLMENTS, WORKER)]["status"]["request"] = {"credential": credential}
+    assert place.start(client=old)[0] == 200
+
+
+def test_status_points_to_another_rentals_tunnel(place: Place) -> None:
+    """Whoever may write the namespace of the workload can change that status."""
+    tunnel = place.rental()
+    other = place.rental("ffffffffffff", 99)["status"]["tunnelId"]
+    tunnel["status"]["tunnelId"] = other
+    code, answer, _ = place.start()
+    assert (code, list(answer)) == (403, ["message"])
+    assert not place.token_calls()
+    assert not place.launches()
+
+
+def test_tunnel_was_deleted_at_cloudflare(place: Place) -> None:
+    tunnel = place.rental()
+    place.cf.tunnels[tunnel["status"]["tunnelId"]]["deleted_at"] = PAST
+    assert place.start()[0] == 403
+    assert not place.token_calls()
+
+
 def test_stale_generation(place: Place) -> None:
     place.rental(generation=2)
     assert place.start(client=place.certificate(uri(RENTAL, 1)))[0] == 403
@@ -430,7 +476,12 @@ def _replace_tunnel(place: Place) -> None:
     place.k8s.objects[(PLURAL, WORKER)]["status"]["tunnelId"] = str(uuid.uuid4())
 
 
-@pytest.mark.parametrize("change, code", [(_revoke, 403), (_replace_tunnel, 503)])
+def _renew(place: Place) -> None:
+    place.k8s.objects[(ENROLLMENTS, WORKER)]["status"]["certificate"]["sha256"] = "new"
+
+
+@pytest.mark.parametrize(
+    "change, code", [(_revoke, 403), (_replace_tunnel, 503), (_renew, 401)])
 def test_change_during_the_call(
     place: Place, change: Callable[[Place], None], code: int
 ) -> None:
@@ -485,6 +536,13 @@ def test_cloudflare_fails(place: Place, fault: dict[str, Any], code: int, retry:
     place.stop()
     place.replica()
     assert place.start(launch)[0] == 200
+
+
+def test_tunnel_cannot_be_checked(place: Place) -> None:
+    place.rental()
+    place.cf.fail("GET", "/cfd_tunnel/[^/]+$", status=403)
+    assert place.start()[0] == 502
+    assert not place.token_calls()
 
 
 def test_rate_limit_of_cloudflare_stops_further_calls(place: Place) -> None:
