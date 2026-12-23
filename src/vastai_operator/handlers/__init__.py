@@ -12,7 +12,7 @@ from typing import Any
 import kopf
 from kubernetes import config as k8s_config
 
-from .. import leadership
+from .. import account, leadership
 from ..config import CONFIG
 from . import alert, envvar, group, instance, order, template
 
@@ -32,8 +32,10 @@ async def configure(settings: kopf.OperatorSettings, **_: Any) -> None:
     # kopf starts watching only after startup: a standby waits here and runs
     # no handler or timer.
     await leadership.start()
+    account.start()
 
 
 @kopf.on.cleanup()
 async def hand_over(**_: Any) -> None:
+    account.stop()
     await leadership.stop()

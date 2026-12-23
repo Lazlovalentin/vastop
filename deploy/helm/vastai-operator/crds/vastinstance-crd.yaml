@@ -509,6 +509,10 @@ spec:
                 rolloverOfferId:
                   type: integer
                   nullable: true
+                rolloverCostPerHour:
+                  type: number
+                  nullable: true
+                  description: Price of the replacement, paid next to actualCostPerHour.
                 rolloverLaunchTime:
                   type: string
                   format: date-time

@@ -64,6 +64,39 @@ spec:
             summary: "No active vastai-operator"
             description: "No operator replica reports itself active. Rentals keep running, but nothing is repaired, and other Vast alerts may resolve although their problem remains."
             runbook_url: {{ $runbooks }}/VastOperatorDown.md
+        {{- $job := printf "{job=\"%s/%s\"}" .Release.Namespace (include "vastai-operator.fullname" .) }}
+        {{- $credits := list
+          (list "VastCreditLow" "warning" ($rule.creditWarningHours | default 48))
+          (list "VastCreditCritical" "critical" ($rule.creditCriticalHours | default 12))
+        }}
+        {{- range $credits }}
+        # Hours left. Silent while nothing is spent, and while autobilling will refill.
+        - alert: {{ index . 0 }}
+          expr: |
+            max(vastop_account_credit_dollars{{ $job }})
+              / (max(vastop_account_spend_dollars_per_hour{{ $job }}) > 0) < {{ index . 2 }}
+            unless
+            max(vastop_account_credit_dollars{{ $job }})
+              >= (max(vastop_account_autobilling_threshold_dollars{{ $job }}) > 0)
+          for: {{ $rule.creditLowFor | default "30m" }}
+          labels:
+            severity: {{ index $severity (index . 0) | default (index . 1) }}
+            namespace: {{ $.Release.Namespace }}
+          annotations:
+            summary: "Vast.ai credit lasts {{`{{ printf \"%.0f\" $value }}`}} more hours"
+            description: "At the current spend of the whole account the prepaid credit runs out then, and Vast.ai stops every rental."
+            runbook_url: {{ $runbooks }}/{{ index . 0 }}.md
+        {{- end }}
+        - alert: VastCreditUnreadable
+          expr: time() - max(vastop_account_last_success_timestamp_seconds{{ $job }}) > {{ $rule.creditUnreadSeconds | default 2700 | int }}
+          for: 15m
+          labels:
+            severity: {{ index $severity "VastCreditUnreadable" | default "warning" }}
+            namespace: {{ .Release.Namespace }}
+          annotations:
+            summary: "The Vast.ai credit cannot be read"
+            description: "The operator cannot read the account or its rentals, so nobody would be warned before the credit runs out."
+            runbook_url: {{ $runbooks }}/VastCreditUnreadable.md
 {{- if .Values.enrollment.enabled }}
         - alert: VastWorkerCertificateExpiring
           expr: |

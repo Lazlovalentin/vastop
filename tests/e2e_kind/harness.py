@@ -325,6 +325,9 @@ class FakeAdmin:
     def faults(self, **faults: Any) -> None:
         self._call("POST", "/_admin/faults/", faults)
 
+    def set_account(self, **fields: Any) -> None:
+        self._call("POST", "/_admin/account/", fields)
+
     def instances(self) -> list[dict[str, Any]]:
         return self.state()["instances"]
 

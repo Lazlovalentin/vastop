@@ -1,8 +1,9 @@
 """Prometheus metrics of every VastInstance, for alerting through Alertmanager.
 
 The values are read from the Kubernetes API during the scrape and nothing is
-kept in memory. When that read fails the scrape fails: Prometheus then reports
-the operator as down instead of seeing "no problems".
+kept in memory, except those of the Vast.ai account (see ``account.py``). When
+that read fails the scrape fails: Prometheus then reports the operator as down
+instead of seeing "no problems".
 """
 
 from __future__ import annotations
@@ -19,9 +20,9 @@ from prometheus_client import start_http_server
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector, CollectorRegistry
 
-from . import enrollment
+from . import account, enrollment
 from .config import CONFIG
-from .problems import current_problems, parse_time
+from .problems import current_problems, parse_time, rental_gone
 
 logger = logging.getLogger(__name__)
 k8s_config: Any = config  # the kubernetes package has no type hints
@@ -112,6 +113,7 @@ class InstanceCollector(Collector):
         if leader:  # one source, or every alert would exist once per replica
             yield from _instance_metrics(self._list_instances())
             yield _certificate_metric(self._list_enrollments())
+            yield from _account_metrics()
 
 
 def _instance_metrics(instances: Iterable[dict[str, Any]]) -> list[Metric]:
@@ -131,8 +133,16 @@ def _instance_metrics(instances: Iterable[dict[str, Any]]) -> list[Metric]:
         "Unix time at which the event last happened to the VastInstance.",
         labels=[*key, "event"],
     )
+    cost = GaugeMetricFamily(
+        "vastop_instance_cost_dollars_per_hour",
+        "Price of a rental of the VastInstance, GPU and storage. Both rentals are paid"
+        " while a replacement is in flight.",
+        labels=[*key, "rental"],
+    )
     for obj in instances:
         meta = obj["metadata"]
+        for rental, price in _costs(obj.get("status") or {}):
+            cost.add_metric([meta["namespace"], meta["name"], rental], price)
         if meta.get("deletionTimestamp"):
             continue  # somebody removes it on purpose
         labels = [meta["namespace"], meta["name"]]
@@ -145,7 +155,49 @@ def _instance_metrics(instances: Iterable[dict[str, Any]]) -> list[Metric]:
             happened = parse_time(when)
             if happened is not None:
                 last_event.add_metric([*labels, event], happened.timestamp())
-    return [info, problem, last_event]
+    return [info, problem, last_event, cost]
+
+
+def _costs(status: dict[str, Any]) -> Iterator[tuple[str, float]]:
+    """Prices of the rentals that exist now. A lost one leaves its price in status."""
+    rented = status.get("instanceId") or status.get("observedInstanceId")
+    for rental, exists, key in (
+        ("current", rented and not rental_gone(status), "actualCostPerHour"),
+        ("replacement", status.get("rolloverInstanceId"), "rolloverCostPerHour"),
+    ):
+        price = status.get(key)
+        if exists and price is not None:
+            yield rental, float(price)
+
+
+def _account_metrics() -> Iterator[Metric]:
+    """No personal data in labels. All of it is about the operator's own API key."""
+    if not account.polling():
+        return
+    yield GaugeMetricFamily(
+        "vastop_account_last_success_timestamp_seconds",
+        "Unix time at which the Vast.ai account of the operator's own API key was last read,"
+        " 0 if never.",
+        value=account.last_success(),
+    )
+    reading = account.current()
+    if reading is None:
+        return
+    yield GaugeMetricFamily(
+        "vastop_account_credit_dollars",
+        "Prepaid credit left on the account of the operator's own API key.",
+        value=reading.account.credit,
+    )
+    yield GaugeMetricFamily(
+        "vastop_account_spend_dollars_per_hour",
+        "Price of all rentals on that account, also those the operator does not manage.",
+        value=reading.spend_per_hour,
+    )
+    yield GaugeMetricFamily(
+        "vastop_account_autobilling_threshold_dollars",
+        "Vast.ai charges the saved card when the credit falls below this; 0 if it does not.",
+        value=reading.account.autobilling_threshold,
+    )
 
 
 def _certificate_metric(records: Iterable[dict[str, Any]]) -> Metric:

@@ -43,6 +43,8 @@ class OperatorConfig:
     # How often a Ready template is read back from Vast.ai to catch drift or
     # an external delete.
     template_verify_seconds: float = 600.0
+    # How often credit and spend of the account are read for the metrics.
+    account_poll_seconds: float = 300.0
     # How long a create without an answer may still show up on Vast.ai. Must
     # exceed the SDK's 120s request timeout; only then is a launch repeated.
     create_settle_seconds: float = 180.0
@@ -73,7 +75,9 @@ class OperatorConfig:
     cloudflare_token_env: str = "CLOUDFLARE_API_TOKEN"
 
     def __post_init__(self) -> None:
-        """A half configured enrollment must not start."""
+        """A bad interval or a half configured enrollment must not start."""
+        if self.account_poll_seconds <= 0:
+            raise ValueError("VAST_ACCOUNT_POLL_INTERVAL must be positive")
         if self.enrollment_url and not re.fullmatch(r"https://[^\s'\"\\]+", self.enrollment_url):
             raise ValueError("VAST_ENROLLMENT_URL must be an https URL")
         if not 600 <= self.enrollment_ttl_seconds <= 86400:
@@ -94,6 +98,7 @@ class OperatorConfig:
             order_refresh_seconds=float(os.getenv("VAST_ORDER_REFRESH", "300")),
             health_probe_seconds=float(os.getenv("VAST_HEALTH_PROBE_INTERVAL", "24")),
             template_verify_seconds=float(os.getenv("VAST_TEMPLATE_VERIFY_INTERVAL", "600")),
+            account_poll_seconds=float(os.getenv("VAST_ACCOUNT_POLL_INTERVAL", "300")),
             create_settle_seconds=float(os.getenv("VAST_CREATE_SETTLE_SECONDS", "180")),
             failed_machine_seconds=float(os.getenv("VAST_FAILED_MACHINE_SECONDS", "86400")),
             lease_namespace=_lease_namespace(),

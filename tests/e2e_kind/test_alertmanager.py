@@ -42,6 +42,7 @@ METRICS = {
         "eventHoldSeconds": 15,
         "keepFiringFor": "5s",
         "operatorDownFor": "5s",
+        "creditLowFor": "5s",
     },
 }
 
@@ -102,7 +103,8 @@ def alerts(cluster: Cluster) -> Iterator[Alerts]:
     # Tests scale the Deployment with kubectl, which Helm 4 refuses to overwrite.
     cluster.helm("uninstall", "vastop", "-n", SYSTEM_NS, "--ignore-not-found", "--wait")
     # Two replicas: the standby is scraped as well and must not add alerts.
-    cluster.install_operator(CHART, "vastop", "e2e", replicas=2, metrics=METRICS)
+    cluster.install_operator(CHART, "vastop", "e2e", replicas=2, metrics=METRICS,
+                             config={"accountPollIntervalSeconds": 3})
     with cluster.port_forward("svc/alert-recorder", 8080) as base:
 
         def read() -> list[dict[str, Any]]:
@@ -236,6 +238,20 @@ def test_unhealthy_worker_fires_and_resolves(
     _wait(alerts, "VastWorkerUnhealthy", "firing", "sick")
     fake.patch_instance(rental, healthy=True)
     _wait(alerts, "VastWorkerUnhealthy", "resolved", "sick")
+
+
+def test_low_credit_fires_and_resolves(
+    cluster: Cluster, fake: FakeAdmin, alerts: Alerts
+) -> None:
+    _rent(cluster, "paid")
+    fake.set_account(credit=0.5)
+    try:
+        alert = _wait(alerts, "VastCreditCritical", "firing")
+        assert alert["labels"]["namespace"] == SYSTEM_NS
+        assert "owner@example.com" not in json.dumps(alert)
+    finally:
+        fake.set_account(credit=1000.0)
+    _wait(alerts, "VastCreditCritical", "resolved")
 
 
 def test_operator_down_fires_and_resolves(cluster: Cluster, alerts: Alerts) -> None:

@@ -234,7 +234,7 @@ async def test_blue_kept_while_green_unhealthy(monkeypatch: pytest.MonkeyPatch) 
         client=client, ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
     )
     assert client.destroyed == []
-    assert patch.status == {}
+    assert patch.status == {"rolloverCostPerHour": 0.1}  # only the price is mirrored
 
 
 async def test_green_aborted_after_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
