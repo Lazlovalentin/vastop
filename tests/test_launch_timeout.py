@@ -3,6 +3,7 @@
 # ruff: noqa: F811 -- the imported fixtures and the arguments share names
 from __future__ import annotations
 
+import copy
 import datetime as dt
 from pathlib import Path
 from typing import Any
@@ -301,6 +302,24 @@ async def test_alert_reads_the_rental_before_it_destroys(
     monkeypatch.setattr(alert.VastClient, "get_instance", _down)
     with pytest.raises(kopf.TemporaryError, match="Cannot read the rental"):
         await _recreate(world)
+    assert world.destroys() == []
+
+
+@pytest.mark.parametrize("problem", ["LaunchTimedOut", "WorkerUnhealthy"])
+async def test_alert_keeps_a_rental_that_recovered_before_the_lock(
+    world: World, problem: str
+) -> None:
+    rental = await _stuck(world)
+    await _tick(world)
+    seen = copy.deepcopy(world.obj)
+    if problem == "WorkerUnhealthy":
+        seen["status"].update(phase="Running", launchTimedOut=None, workerHealthy=False)
+    assert current_problems(seen["status"]) == {problem}
+    world.vast.patch_instance(rental, {"actual_status": "running"})
+    assert await _tick(world) == set()
+    assert await alert._do_recreate(
+        namespace=NS, instance_name="inst", instance_obj=seen, logger=logger
+    ) is None
     assert world.destroys() == []
 
 

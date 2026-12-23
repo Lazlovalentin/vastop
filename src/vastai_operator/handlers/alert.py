@@ -174,6 +174,10 @@ async def _do_recreate(
         if live["status"].get("instanceId") != observed:
             logger.info("VastInstance %s was already replaced; not recreating", instance_name)
             return None
+        # The event was seen before the lock; the rental may have recovered since.
+        if _still_broken(instance_obj.get("status") or {}) and not _still_broken(live["status"]):
+            logger.info("VastInstance %s recovered by now; not recreating", instance_name)
+            return None
         return await _recreate(ref, live["spec"], live["status"], logger)
 
 
