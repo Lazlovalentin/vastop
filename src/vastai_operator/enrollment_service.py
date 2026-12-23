@@ -7,6 +7,7 @@ reads VastEnrollments, writes their status and creates CertificateRequests.
     POST /v1/identity  {"launchId", "token"}          the URI to put into the CSR
     POST /v1/enroll    {"launchId", "token", "csr"}   first certificate
     POST /v1/renew     {"launchId", "csr"}            next one, over mTLS
+    POST /v1/ticket-keys  {"launchId"}                the keys of the Gateway, over mTLS
 
 A credential (the token, or the latest certificate) is good for one CSR. The
 claim is a compare-and-swap on the record, so of two different requests one
@@ -41,7 +42,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 from kubernetes import client as k8s_client
 from kubernetes import config
 
-from . import enrollment
+from . import enrollment, ticket_keys
 from .config import CONFIG, OperatorConfig
 from .worker_cert import CertificateProblem, check_issued, load_csr
 
@@ -80,6 +81,8 @@ class Files:
     key: Path = Path("/etc/enrollment/tls/tls.key")
     # CAs of worker certificates; two of them during a CA rotation.
     worker_ca: Path = Path("/etc/enrollment/trust/ca.crt")
+    # Public keys of the Gateway. Read only when CONFIG has the ticket issuer.
+    ticket_keys: Path = Path("/etc/enrollment/ticket-keys/jwks.json")
 
 
 @dataclass(frozen=True)
@@ -106,10 +109,15 @@ def _csr_digest(csr: x509.CertificateSigningRequest) -> str:
 class Enrollment:
     """The rules, without HTTP. ``api`` is a CustomObjectsApi."""
 
-    def __init__(self, api: Any, worker_ca: Path, settings: OperatorConfig = CONFIG) -> None:
+    def __init__(
+        self, api: Any, worker_ca: Path, settings: OperatorConfig = CONFIG,
+        ticket_keys: Path = Files.ticket_keys,
+    ) -> None:
         self._api = api
         self._worker_ca = worker_ca
         self._settings = settings
+        self._ticket_keys = ticket_keys
+        self.ticket_issuer = settings.ticket_issuer
         self._records = enrollment.collection()
         self._requests = {
             **self._records, "group": "cert-manager.io", "version": "v1",
@@ -129,6 +137,21 @@ class Enrollment:
         return self._issue(
             lambda: self._certificate_record(launch_id, credential), credential, csr, old_key
         )
+
+    def ticket_keys(self, launch_id: str, certificate: bytes) -> dict[str, str]:
+        """For an active rental only, like a renewal.
+
+        The keys are no secret. But nobody else needs them, a rental without a
+        certificate takes no work, and so the open port shows strangers neither
+        the keys nor when they change.
+        """
+        self._certificate_record(launch_id, hashlib.sha256(certificate).hexdigest())
+        try:
+            return {"issuer": self.ticket_issuer, "jwks": ticket_keys.read(self._ticket_keys)}
+        except ticket_keys.KeySetProblem as exc:
+            # Not the set before it: agents keep theirs, and a repair is not hidden.
+            logger.error("The ticket keys are not served: %s", exc)
+            raise _unavailable("the ticket keys are not usable") from exc
 
     def _read(self, launch_id: str) -> dict[str, Any] | None:
         if not _LAUNCH_ID_RE.fullmatch(launch_id):
@@ -440,6 +463,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         call = {
             "/v1/identity": self._identity, "/v1/enroll": self._enroll, "/v1/renew": self._renew,
+            "/v1/ticket-keys": self._ticket_keys,
         }.get(self.path)
         if call is None:
             self._send(*_NOT_FOUND)
@@ -465,11 +489,20 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _renew(self, body: dict[str, str]) -> dict[str, str]:
         launch_id, csr = _strings(body, "launchId", "csr")
+        return {"certificate": self.server.service.renew(launch_id, self._certificate(), csr)}
+
+    def _ticket_keys(self, body: dict[str, str]) -> dict[str, str]:
+        if not self.server.service.ticket_issuer:
+            raise Answer(404, "not found")
+        (launch_id,) = _strings(body, "launchId")
+        return self.server.service.ticket_keys(launch_id, self._certificate())
+
+    def _certificate(self) -> bytes:
         connection: Any = self.connection
-        certificate = connection.getpeercert(binary_form=True)
+        certificate: bytes | None = connection.getpeercert(binary_form=True)
         if not certificate:
-            raise Answer(401, "a renewal needs the current client certificate")
-        return {"certificate": self.server.service.renew(launch_id, certificate, csr)}
+            raise Answer(401, "this call needs the current client certificate")
+        return certificate
 
     def _body(self) -> dict[str, Any]:
         length = self.headers.get("Content-Length") or ""
@@ -515,7 +548,9 @@ def main(files: Files | None = None, port: int = PORT) -> None:
     k8s_config: Any = config  # the kubernetes package has no type hints
     k8s_config.load_incluster_config()
     files = files or Files()
-    service = Enrollment(k8s_client.CustomObjectsApi(), files.worker_ca)
+    service = Enrollment(
+        k8s_client.CustomObjectsApi(), files.worker_ca, ticket_keys=files.ticket_keys
+    )
     server = Server(("", port), service, files)
     logger.info("Serving enrollment on port %s", port)
     server.serve_forever()

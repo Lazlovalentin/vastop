@@ -175,6 +175,7 @@ replace the rentals. The service answers:
 | `POST /v1/identity` | `launchId`, `token` | `identity`, the only URI the CSR may contain |
 | `POST /v1/enroll` | `launchId`, `token`, `csr` | `certificate` |
 | `POST /v1/renew` over mTLS | `launchId`, `csr` with a new key | `certificate` |
+| `POST /v1/ticket-keys` over mTLS | `launchId` | `issuer`, `jwks` (JSON text), see below |
 
 After 202 or 503 repeat the same request, with the same CSR, when `Retry-After`
 has passed. Any 4xx is final. The rental finds `VASTOP_LAUNCH_ID`,
@@ -183,6 +184,28 @@ has passed. Any 4xx is final. The rental finds `VASTOP_LAUNCH_ID`,
 To revoke an identity by hand, set `spec.revokedAt` of its VastEnrollment to the
 current time. This stops renewals; whoever accepts worker connections has to check
 the record too, because a certificate that was issued stays valid for up to 24 h.
+
+### Ticket keys
+
+A Gateway that signs tickets for the workers can hand its public keys to them
+through this service. Put a JWK Set into a ConfigMap in `enrollment.namespace`:
+
+```yaml
+enrollment:
+  ticketKeys:
+    configMapName: gateway-ticket-keys # key jwks.json
+    issuer: https://gateway.example.com
+```
+
+`POST /v1/ticket-keys` needs the latest certificate of a rental that is not
+revoked, like a renewal. Without `configMapName` it answers 404.
+
+The file is read on every call, so a change of the ConfigMap needs no rollout.
+The kubelet brings it into the pods within about two minutes, not into all of them
+at the same moment. The set is served whole or not at all: a private key (`d`), a
+key other than Ed25519, an unknown field, a repeated `kid`, an empty set or more
+than 16 keys give 503 and an ERROR `The ticket keys are not served`. Certificates
+are not affected by that.
 
 ## Public names through Cloudflare Tunnels
 

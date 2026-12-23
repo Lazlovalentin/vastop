@@ -5,6 +5,14 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## Unreleased
+
+### Added
+
+- The enrollment service can give rentals the public keys of the Gateway tickets
+  (`POST /v1/ticket-keys`), off by default (chart value `enrollment.ticketKeys`).
+  They come from a ConfigMap and change without a rollout.
+
 ## 0.11.0
 
 Apply the CRDs before the upgrade: Helm does not update them, and the API server

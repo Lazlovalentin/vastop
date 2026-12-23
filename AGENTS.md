@@ -389,6 +389,8 @@ required before changing behavior:
     its own (`python -m vastai_operator.enrollment_service`, own ServiceAccount):
     the operator writes `spec`, the service writes `status`. It keeps no state;
     `_claim` spends a credential on one CSR with a compare-and-swap.
+    `ticket_keys.py` checks the JWK Set of the Gateway that `/v1/ticket-keys`
+    serves, on every call; `shared/pool/tickets.py` of the workers reads it.
     `worker_cert.py` holds the CSR and certificate checks. The issuer and its
     approval policy live in the GitOps repo, `infrastructure/base/gpu-pki`;
     `tests/pki.py` repeats that policy, so change both.

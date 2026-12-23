@@ -76,6 +76,8 @@ class OperatorConfig:
     enrollment_ttl_seconds: float = 3600.0
     enrollment_trust_domain: str = ""
     enrollment_issuer: str = "gpu-worker"
+    # `iss` of the Gateway tickets; empty: the service gives out no ticket keys.
+    ticket_issuer: str = ""
     # Public routes of rentals; None turns them off. The operator and the tunnel
     # process share the settings, only the latter has the token.
     cloudflare: CloudflareSettings | None = None
@@ -125,6 +127,7 @@ class OperatorConfig:
             enrollment_ttl_seconds=float(os.getenv("VAST_ENROLLMENT_TTL", "3600")),
             enrollment_trust_domain=os.getenv("VAST_ENROLLMENT_TRUST_DOMAIN", ""),
             enrollment_issuer=os.getenv("VAST_ENROLLMENT_ISSUER", "gpu-worker"),
+            ticket_issuer=os.getenv("VAST_TICKET_ISSUER", ""),
             cloudflare=CloudflareSettings.from_json(os.getenv("VAST_CLOUDFLARE", "")),
             cloudflare_api_url=os.getenv("VAST_CLOUDFLARE_API_URL", cls.cloudflare_api_url),
         )
