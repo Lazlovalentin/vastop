@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 
 from .config import CONFIG
-from .spend import hourly_cost
+from .cost import hourly_cost
 from .vast_client import Account, VastClient
 
 logger = logging.getLogger(__name__)

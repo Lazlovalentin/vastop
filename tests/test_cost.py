@@ -22,8 +22,8 @@ from tests.test_rollover import _Client, _pending_status, _state
 from tests.test_wire_fakevast import fake  # noqa: F401 - fixture: the real SDK against fakevast
 from vastai_operator import account, metrics, operations, vast_client
 from vastai_operator.config import OperatorConfig
+from vastai_operator.cost import hourly_cost
 from vastai_operator.handlers import instance
-from vastai_operator.spend import hourly_cost
 from vastai_operator.vast_client import InstanceState, VastAPIError, VastClient
 
 

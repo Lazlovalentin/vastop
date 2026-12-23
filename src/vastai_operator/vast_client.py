@@ -23,9 +23,9 @@ except ImportError:  # pragma: no cover - fallback to deprecated package name
 
 from . import enrollment, leadership
 from .config import CONFIG
+from .cost import rental_cost
 from .labels import owner_uid
 from .leadership import NotLeaderError, NotSentError
-from .spend import rental_cost
 
 logger = logging.getLogger(__name__)
 
