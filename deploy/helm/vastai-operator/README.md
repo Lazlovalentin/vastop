@@ -217,8 +217,8 @@ kubectl get vasttunnels -A
 
 `Provisioned` means that tunnel, ingress and DNS exist, `Connected` that
 Cloudflare also sees a connector. Neither says that the worker answers. The
-rental finds `VASTOP_ROUTE_ID` and `VASTOP_ROUTE_HOSTNAME` in its env. It does not
-get the connector token: handing that out is not part of this component yet.
+rental finds `VASTOP_ROUTE_ID` and `VASTOP_ROUTE_HOSTNAME` in its env. It gets the
+connector token from the [broker](#connector-tokens).
 
 - Records and tunnels of others are never changed. If the name is taken, the
   VastTunnel fails with `DnsConflict`.
@@ -237,6 +237,50 @@ get the connector token: handing that out is not part of this component yet.
   egress addresses.
 - Every tunnel costs about 3 API calls a minute. Cloudflare allows 1200 calls in
   5 minutes per user, which is enough for about 80 rentals.
+
+### Connector tokens
+
+`cloudflared` in the rental needs the token of its tunnel. The broker, a
+Deployment of its own in `enrollment.namespace`, reads it from Cloudflare for
+every call and stores it nowhere. The rental authenticates with its worker
+certificate and finds the URL in `VASTOP_CONNECTOR_URL`.
+
+```yaml
+cloudflare:
+  broker:
+    enabled: true
+    url: https://connector.example.com
+    existingSecret: broker-token # key CLOUDFLARE_API_TOKEN, enrollment.namespace
+    tlsSecretName: broker-tls    # server certificate, enrollment.namespace
+```
+
+Make a separate API token with Cloudflare Tunnel Edit on the account and nothing
+else. Cloudflare has no permission that only reads a connector token, so Edit is
+the least possible; the broker itself sends no writes. The chart refuses the
+Secret of the controller, but it cannot see what a token may do: check that when
+you create it. A load balancer in front of the Service must pass TLS through.
+
+`POST /v1/connector/start` over mTLS takes `workerId`, the value of
+`VASTOP_LAUNCH_ID`, and `launchId`, a new lowercase random UUID for every call.
+
+| Answer | Meaning | What the rental does |
+|--------|---------|----------------------|
+| 200 `tunnelId`, `token` | The tunnel is `Provisioned` or `Connected` | Starts `cloudflared` |
+| 202 | The tunnel is not ready | Calls again after `Retry-After` |
+| 429 | More than 5 starts in 10 minutes or 50 in a day, or calls within 5 seconds | Calls again after `Retry-After` |
+| 502, 503, 504 | Cloudflare or Kubernetes failed | Calls again after `Retry-After` |
+| 409 | This `launchId` was used before | Calls again with a new one |
+| 400, 401, 403 | Bad request, no valid certificate, or the rental is not active | Does not repeat it |
+
+Every token that was given out has a VastConnectorLaunch, which holds no secret
+and goes away with the VastEnrollment. A lost answer is not repeated: the next
+call takes a new `launchId`, and so does a restart of `cloudflared`.
+
+```bash
+kubectl get vastconnectorlaunches -n vast-enrollment
+```
+
+A token that was given out stays valid until the tunnel is deleted.
 
 ## Alerts
 

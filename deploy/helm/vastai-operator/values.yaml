@@ -166,6 +166,25 @@ cloudflare:
   resources:
     requests: {cpu: 20m, memory: 128Mi, ephemeral-storage: 16Mi}
     limits: {memory: 256Mi}
+  # Gives a rental the connector token of its tunnel, against its worker
+  # certificate. A Deployment of its own in enrollment.namespace.
+  broker:
+    enabled: false
+    url: ""                     # https URL at which rentals reach the broker
+    # Secret in enrollment.namespace, with a token of its own: Cloudflare Tunnel
+    # Edit on the account and nothing else, above all no DNS permission.
+    existingSecret: ""
+    key: CLOUDFLARE_API_TOKEN
+    tlsSecretName: ""           # server certificate for the host in url
+    replicas: 2
+    service:
+      # TLS must reach the pod untouched: the worker certificate is in it.
+      type: ClusterIP
+      annotations: {}
+    extraEnv: []
+    resources:
+      requests: {cpu: 20m, memory: 96Mi, ephemeral-storage: 16Mi}
+      limits: {memory: 256Mi}
 
 serviceAccount:
   create: true

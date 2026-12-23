@@ -1,18 +1,21 @@
 """The few Cloudflare API calls a tunnel needs.
 
 Answers can carry a tunnel secret, also the one to a create. Only the fields of
-:class:`Tunnel` and :class:`DnsRecord` leave this module, and an error names the
-HTTP status and Cloudflare's error codes, never the text of the answer.
+:class:`Tunnel` and :class:`DnsRecord` leave this module, and the connector token
+that the broker asks for. An error names the HTTP status and Cloudflare's error
+codes, never the text of the answer.
 """
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import json
 import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -44,6 +47,14 @@ class NotFoundError(CloudflareError):
     pass
 
 
+class RateLimitedError(CloudflareError):
+    pass
+
+
+class NoAnswerInTimeError(CloudflareError):
+    pass
+
+
 @dataclass(frozen=True)
 class Tunnel:
     id: str
@@ -65,6 +76,19 @@ class DnsRecord:
     content: str
     proxied: bool
     comment: str
+
+
+@dataclass(frozen=True)
+class ConnectorToken:
+    """Lets cloudflared run the tunnel. The value is not part of the repr."""
+
+    tunnel_id: str
+    value: str = field(repr=False)
+
+
+def _connector_token(raw: str) -> ConnectorToken:
+    """The token is base64 of JSON; cloudflared reads the same fields from it."""
+    return ConnectorToken(str(UUID(json.loads(base64.b64decode(raw, validate=True))["t"])), raw)
 
 
 def _tunnel(raw: dict[str, Any]) -> Tunnel:
@@ -97,11 +121,12 @@ class CloudflareApi:
         base_url: str,
         guard: Callable[[], None],
         clock: Callable[[], float] = time.monotonic,
+        timeout: float = TIMEOUT_SECONDS,
     ) -> None:
         self._http = httpx.Client(
             base_url=base_url,
             headers={"Authorization": f"Bearer {token}"},
-            timeout=TIMEOUT_SECONDS,
+            timeout=timeout,
             follow_redirects=False,
         )
         self._guard = guard
@@ -131,6 +156,14 @@ class CloudflareApi:
         except NotFoundError:
             return None
         return None if tunnel.deleted else tunnel
+
+    def connector_token(self, account: str, tunnel_id: str) -> ConnectorToken:
+        """The current one: Cloudflare gives a new one after a rotation."""
+        path = f"/accounts/{account}/cfd_tunnel/{tunnel_id}/token"
+        token = self._one("read connector token", "GET", path, _connector_token)
+        if token.tunnel_id != tunnel_id:
+            raise CloudflareError("read connector token: it belongs to another tunnel")
+        return token
 
     def create_tunnel(self, account: str, name: str) -> Tunnel:
         return self._one(
@@ -175,7 +208,7 @@ class CloudflareApi:
         self._delete("delete DNS record", f"/zones/{zone}/dns_records/{record_id}")
 
     def _one(
-        self, what: str, method: str, path: str, parse: Callable[[dict[str, Any]], T],
+        self, what: str, method: str, path: str, parse: Callable[[Any], T],
         body: dict[str, Any] | None = None,
     ) -> T:
         return _parsed(what, parse, self._call(what, method, path, body=body)["result"])
@@ -205,22 +238,24 @@ class CloudflareApi:
         with self._lock:
             wait = self._blocked_until - self._clock()
         if wait > 0:
-            raise CloudflareError(f"{what}: waiting for the rate limit", wait)
+            raise RateLimitedError(f"{what}: waiting for the rate limit", wait)
         if method != "GET":
             self._guard()
         try:
             answer = self._http.request(method, path, params=params, json=body)
+        except httpx.TimeoutException as exc:
+            raise NoAnswerInTimeError(f"{what}: {type(exc).__name__}") from None
         except httpx.HTTPError as exc:
             raise CloudflareError(f"{what}: {type(exc).__name__}") from None
         if answer.status_code == 429:
             seconds = _retry_after(answer)
             with self._lock:
                 self._blocked_until = self._clock() + seconds
-            raise CloudflareError(f"{what}: rate limited", seconds)
+            raise RateLimitedError(f"{what}: rate limited", seconds)
         return _checked(what, answer)
 
 
-def _parsed(what: str, parse: Callable[[dict[str, Any]], T], raw: Any) -> T:
+def _parsed(what: str, parse: Callable[[Any], T], raw: Any) -> T:
     try:
         return parse(raw)
     except (AttributeError, KeyError, TypeError, ValueError):

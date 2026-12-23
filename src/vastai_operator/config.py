@@ -81,6 +81,8 @@ class OperatorConfig:
     cloudflare: CloudflareSettings | None = None
     cloudflare_api_url: str = "https://api.cloudflare.com/client/v4"
     cloudflare_token_env: str = "CLOUDFLARE_API_TOKEN"
+    # Where rentals with a public route reach the token broker; empty without one.
+    connector_url: str = ""
 
     def __post_init__(self) -> None:
         """A bad interval, a meaningless limit or a half configured enrollment must not start."""
@@ -89,8 +91,11 @@ class OperatorConfig:
         limit = self.max_hourly_cost_usd
         if limit is not None and not (math.isfinite(limit) and limit > 0):
             raise ValueError("VAST_MAX_HOURLY_COST_USD must be above 0; empty turns it off")
-        if self.enrollment_url and not re.fullmatch(r"https://[^\s'\"\\]+", self.enrollment_url):
-            raise ValueError("VAST_ENROLLMENT_URL must be an https URL")
+        for name, url in (
+            ("VAST_ENROLLMENT_URL", self.enrollment_url), ("VAST_CONNECTOR_URL", self.connector_url),
+        ):
+            if url and not re.fullmatch(r"https://[^\s'\"\\]+", url):
+                raise ValueError(f"{name} must be an https URL")
         if not 600 <= self.enrollment_ttl_seconds <= 86400:
             raise ValueError("VAST_ENROLLMENT_TTL must be 600 to 86400 seconds")
         roles = sorted(n for n, role in self.release_policy.roles.items() if role.enrollment)
@@ -127,6 +132,7 @@ class OperatorConfig:
             enrollment_issuer=os.getenv("VAST_ENROLLMENT_ISSUER", "gpu-worker"),
             cloudflare=CloudflareSettings.from_json(os.getenv("VAST_CLOUDFLARE", "")),
             cloudflare_api_url=os.getenv("VAST_CLOUDFLARE_API_URL", cls.cloudflare_api_url),
+            connector_url=os.getenv("VAST_CONNECTOR_URL", ""),
         )
 
 

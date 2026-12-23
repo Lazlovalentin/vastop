@@ -17,8 +17,9 @@ Built with [Kopf](https://kopf.readthedocs.io/) and the
 | `VastTemplate` | A Vast.ai template managed from the cluster. Optional: templates that CI publishes are found by name and version. |
 | `VastEnvVar` | An account-level environment variable of Vast.ai. |
 
-`VastEnrollment` and `VastTunnel` are written by the operator itself when the
-chart values `enrollment` and `cloudflare` are on.
+`VastEnrollment`, `VastTunnel` and `VastConnectorLaunch` are written by the
+operator and its services when the chart values `enrollment` and `cloudflare` are
+on.
 
 Deleting a `VastInstance` destroys its rental.
 

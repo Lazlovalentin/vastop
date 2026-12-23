@@ -184,3 +184,82 @@ def test_unsafe_tunnel_values_do_not_render(args: tuple[str, ...], message: str)
     result = _chart(*args)
     assert result.returncode != 0
     assert message in result.stderr
+
+
+# ---------- the token broker ----------
+
+BROKER_NAME = "op-vastai-operator-broker"
+BROKER = (
+    *CLOUDFLARE, *SCOPED, "--set", "cloudflare.broker.enabled=true",
+    "--set", "cloudflare.broker.url=https://broker.example.com",
+    "--set", "cloudflare.broker.existingSecret=broker-token",
+    "--set", "cloudflare.broker.tlsSecretName=broker-tls",
+    "--set", "vastApiKey.existingSecret=vast-key",
+)
+
+
+def _pods(*args: str) -> dict[str, dict[str, Any]]:
+    return {d["metadata"]["name"]: d["spec"]["template"]["spec"]
+            for d in yaml.safe_load_all(_chart(*args).stdout) if d and d["kind"] == "Deployment"}
+
+
+def _secrets(pod: dict[str, Any]) -> set[str]:
+    """Every Secret a pod gets, in whatever way."""
+    (container,) = pod["containers"]
+    assert "envFrom" not in container
+    env = {e["valueFrom"]["secretKeyRef"]["name"] for e in container["env"] if "valueFrom" in e}
+    return env | {v["secret"]["secretName"] for v in pod.get("volumes", []) if "secret" in v}
+
+
+def test_broker_is_opt_in() -> None:
+    assert "broker" not in _chart(*CLOUDFLARE, *SCOPED).stdout.lower()
+
+
+def test_broker_has_neither_vast_nor_dns_credentials() -> None:
+    pods = _pods(*BROKER)
+    # cf-token is the one with DNS Edit. The broker has a token of its own.
+    assert {name: _secrets(pod) for name, pod in pods.items()} == {
+        "op-vastai-operator": {"vast-key"},
+        "op-vastai-operator-cloudflare": {"cf-token"},
+        "op-vastai-operator-enrollment": {"tls"},
+        BROKER_NAME: {"broker-token", "broker-tls"},
+    }
+    pod = pods[BROKER_NAME]
+    assert "VAST_API_KEY" not in str(pod)
+    assert pod["serviceAccountName"] == BROKER_NAME
+    assert pod["containers"][0]["command"] == ["python", "-m", "vastai_operator.cloudflare.broker"]
+    (trust,) = [v["configMap"]["name"] for v in pod["volumes"] if "configMap" in v]
+    assert trust == "gpu-worker-trust"
+
+
+def test_broker_rights_are_narrow() -> None:
+    docs = [d for d in yaml.safe_load_all(_chart(*BROKER).stdout) if d]
+    assert _rights(docs, BROKER_NAME) == {
+        "vastenrollments": ["get"],
+        "vastconnectorlaunches": ["create", "list"],
+        "vasttunnels": ["get"],
+    }
+    assert _granted(docs)[f"vast-enrollment/{BROKER_NAME}"] == {
+        "vastenrollments": ["get"], "vastconnectorlaunches": ["create", "list"]}
+    # Nobody can delete a launch, or its ID would work again.
+    for account in ("op-vastai-operator", "op-vastai-operator-cloudflare", "enrollment"):
+        assert "vastconnectorlaunches" not in _rights(docs, account)
+
+
+def test_rentals_learn_the_url_of_the_broker() -> None:
+    (container,) = _pods(*BROKER)["op-vastai-operator"]["containers"]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    assert env["VAST_CONNECTOR_URL"] == "https://broker.example.com"
+
+
+@pytest.mark.parametrize("change, message", [
+    ("cloudflare.enabled=false", "needs cloudflare.enabled"),
+    ("cloudflare.broker.url=", "cloudflare.broker.url is required"),
+    ("cloudflare.broker.existingSecret=", "cloudflare.broker.existingSecret is required"),
+    ("cloudflare.broker.existingSecret=cf-token", "can change DNS"),
+    ("cloudflare.broker.tlsSecretName=", "cloudflare.broker.tlsSecretName is required"),
+])
+def test_unsafe_broker_values_do_not_render(change: str, message: str) -> None:
+    result = _chart(*BROKER, "--set", change)
+    assert result.returncode != 0
+    assert message in result.stderr

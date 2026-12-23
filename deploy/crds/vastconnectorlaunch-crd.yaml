@@ -1,0 +1,63 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vastconnectorlaunches.vast.ai
+spec:
+  group: vast.ai
+  scope: Namespaced
+  names:
+    kind: VastConnectorLaunch
+    plural: vastconnectorlaunches
+    singular: vastconnectorlaunch
+    shortNames:
+      - vcl
+    categories:
+      - vast
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          description: |
+            One start of cloudflared in a rental that was given a connector token.
+            Created by the token broker and never changed. The name is
+            <launch id of the rental>-<launchId>, so a launch ID works only once.
+            Kubernetes removes it together with its VastEnrollment. Do not delete
+            one by hand: its launch ID would work again.
+          properties:
+            spec:
+              type: object
+              required: [launchId, rentalId, generation, tunnelId]
+              x-kubernetes-validations:
+                - rule: self == oldSelf
+                  message: spec is immutable
+              properties:
+                launchId:
+                  type: string
+                  format: uuid
+                  description: Chosen by the worker for this start. The token itself is stored nowhere.
+                rentalId:
+                  type: integer
+                  minimum: 1
+                generation:
+                  type: integer
+                  minimum: 1
+                tunnelId:
+                  type: string
+                  format: uuid
+      additionalPrinterColumns:
+        - name: Rental
+          type: integer
+          jsonPath: .spec.rentalId
+        - name: Generation
+          type: integer
+          jsonPath: .spec.generation
+        - name: Tunnel
+          type: string
+          jsonPath: .spec.tunnelId
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp

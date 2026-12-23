@@ -64,6 +64,10 @@ spec:
             {{- if .Values.cloudflare.enabled }}
             - name: VAST_CLOUDFLARE
               value: {{ include "vastai-operator.cloudflare" . | quote }}
+            {{- if .Values.cloudflare.broker.enabled }}
+            - name: VAST_CONNECTOR_URL
+              value: {{ .Values.cloudflare.broker.url | quote }}
+            {{- end }}
             {{- end }}
             {{- $ceiling := .Values.config.maxHourlyCostUSD }}
             {{- if and (not (kindIs "invalid" $ceiling)) (ne (toString $ceiling) "") }}

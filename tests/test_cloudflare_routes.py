@@ -67,6 +67,18 @@ async def test_tunnel_is_requested_once_the_rental_is_confirmed(
     assert "blockOwnerDeletion" not in owner
 
 
+async def test_rental_learns_the_url_of_the_broker(
+    world: World, cloudflare: PkiK8s, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert naming.launch_env({"id": "x", "hostname": "y"}).keys() == {
+        naming.ROUTE_ID_ENV, naming.HOSTNAME_ENV}
+    config = dataclasses.replace(naming.CONFIG, connector_url="https://broker.example.com")
+    monkeypatch.setattr(naming, "CONFIG", config)
+    assert naming.launch_env(None) == {}
+    await world.launch()
+    assert _asked(world)["env"]["VASTOP_CONNECTOR_URL"] == "https://broker.example.com"
+
+
 async def test_replacement_has_its_own_tunnel(world: World, cloudflare: PkiK8s) -> None:
     old = await world.launch()
     await _sync(world)
