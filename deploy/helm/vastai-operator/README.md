@@ -55,6 +55,7 @@ kubectl apply -f deploy/crds/
 | `config.healthProbeIntervalSeconds` | `24` | `VAST_HEALTH_PROBE_INTERVAL` (5 probes / 2 min). |
 | `config.searchTimeoutSeconds` | `""` | `VAST_SEARCH_TIMEOUT` (empty = operator default). |
 | `config.orderRefreshSeconds` | `""` | `VAST_ORDER_REFRESH` (empty = operator default). |
+| `config.failedMachineSeconds` | `86400` | `VAST_FAILED_MACHINE_SECONDS`. How long a machine that failed ranks last in its VastOrder; `0` turns it off. |
 | `vastApiKey.create` / `.value` | `false` / `""` | Chart-rendered Secret. |
 | `vastApiKey.existingSecret` | `""` | Reference a pre-existing Secret. |
 | `serviceAccount.create` | `true` | |
@@ -65,6 +66,24 @@ kubectl apply -f deploy/crds/
 | `enrollment.enabled` | `false` | Client certificates for workers, see below. |
 | `cloudflare.enabled` | `false` | A public name for every rental, see below. |
 | `createNamespace` | `false` | Prefer `--create-namespace`. |
+
+## Machines that fail
+
+A rental that is replaced because it failed puts its machine into
+`status.failedMachines` of the VastOrder. Every VastInstance and group that rents
+through this order then uses the machine only when nothing else is offered.
+Entries expire after `config.failedMachineSeconds`. An outbid or expired rental,
+or one that disappeared from Vast.ai, does not count.
+
+To never rent a machine or a host again, name it in the order. Rentals that
+already run there stay; delete them by hand if they must go.
+
+```yaml
+spec:
+  placement:
+    excludeMachines: [12345] # status.matchingOffers[].machineId
+    excludeHosts: [678]      # every machine of this host
+```
 
 ## Template versions
 

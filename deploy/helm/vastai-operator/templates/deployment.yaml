@@ -47,6 +47,8 @@ spec:
               value: {{ .Values.config.syncIntervalSeconds | quote }}
             - name: VAST_HEALTH_PROBE_INTERVAL
               value: {{ .Values.config.healthProbeIntervalSeconds | quote }}
+            - name: VAST_FAILED_MACHINE_SECONDS
+              value: {{ .Values.config.failedMachineSeconds | int | quote }}
             - name: VAST_TEMPLATE_MODE
               value: {{ .Values.config.templateMode | quote }}
             - name: VAST_RELEASE_POLICY

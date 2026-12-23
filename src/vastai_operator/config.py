@@ -46,6 +46,8 @@ class OperatorConfig:
     # How long a create without an answer may still show up on Vast.ai. Must
     # exceed the SDK's 120s request timeout; only then is a launch repeated.
     create_settle_seconds: float = 180.0
+    # How long a machine that failed ranks last in its VastOrder; 0 = never.
+    failed_machine_seconds: float = 86400.0
     # Leader Lease. An empty namespace turns leader election off.
     lease_namespace: str = ""
     lease_name: str = "vastai-operator"
@@ -93,6 +95,7 @@ class OperatorConfig:
             health_probe_seconds=float(os.getenv("VAST_HEALTH_PROBE_INTERVAL", "24")),
             template_verify_seconds=float(os.getenv("VAST_TEMPLATE_VERIFY_INTERVAL", "600")),
             create_settle_seconds=float(os.getenv("VAST_CREATE_SETTLE_SECONDS", "180")),
+            failed_machine_seconds=float(os.getenv("VAST_FAILED_MACHINE_SECONDS", "86400")),
             lease_namespace=_lease_namespace(),
             lease_name=os.getenv("VAST_LEASE_NAME", "vastai-operator"),
             lease_duration_seconds=float(os.getenv("VAST_LEASE_DURATION", "30")),

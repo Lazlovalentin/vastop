@@ -115,6 +115,7 @@ class FakeVastClient:
             "public_ip": "5.6.7.8",
             "offer_id": kwargs["offer_id"],
             "label": kwargs["label"],
+            "is_bid": kwargs.get("bid_price_per_hour") is not None,
         }
         return iid
 
@@ -127,6 +128,7 @@ class FakeVastClient:
             ssh_port=22, dph_total=0.1, ports=raw.get("ports"),
             end_date=raw.get("end_date"),
             container_error=raw.get("container_error"),
+            is_bid=raw["is_bid"],
         )
 
     async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:

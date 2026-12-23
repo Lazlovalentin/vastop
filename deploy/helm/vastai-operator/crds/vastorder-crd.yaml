@@ -125,6 +125,21 @@ spec:
                         type: string
                         enum: [machineId, hostId]
                       description: VastInstanceGroup replicas never share these.
+                    excludeMachines:
+                      type: array
+                      items:
+                        type: integer
+                      description: |
+                        Vast.ai machine ids (status.matchingOffers[].machineId) never
+                        to rent, also not in a fallback region. A rental that
+                        already runs on one is not touched.
+                    excludeHosts:
+                      type: array
+                      items:
+                        type: integer
+                      description: |
+                        Vast.ai host ids; excludes every machine of the host. A rental
+                        that already runs on one is not touched.
                     fallbackRegions:
                       type: array
                       items:
@@ -270,6 +285,24 @@ spec:
                   additionalProperties:
                     type: integer
                   description: Offers dropped by placement, counted per reason.
+                failedMachines:
+                  type: array
+                  description: |
+                    Machines whose rental was replaced because it failed, oldest
+                    first, at most 50. Launches use them last until
+                    VAST_FAILED_MACHINE_SECONDS (24 h) after failedAt.
+                  items:
+                    type: object
+                    properties:
+                      machineId:
+                        type: integer
+                      hostId:
+                        type: integer
+                      reason:
+                        type: string
+                      failedAt:
+                        type: string
+                        format: date-time
                 effectiveBidPerHour:
                   type: number
                   nullable: true

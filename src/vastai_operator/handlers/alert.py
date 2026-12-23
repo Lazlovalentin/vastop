@@ -21,10 +21,16 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import operations, releases
+from .. import failed_machines, operations, releases, surge
 from ..config import CONFIG
 from ..launcher import LaunchError, launch_instance, was_launched
-from ..problems import OPERATION_BLOCKED, RENTAL_EXPIRED, current_problems, lost_rental
+from ..problems import (
+    OPERATION_BLOCKED,
+    RENTAL_EXPIRED,
+    current_problems,
+    lost_rental,
+    machine_at_fault,
+)
 from ..resolver import resolve_api_key
 from ..timeutils import seconds_since
 from ..vast_client import VastAPIError, VastClient
@@ -191,6 +197,10 @@ async def _recreate(
         logger.info("VastInstance %s has an unsettled launch; not recreating", instance_name)
         return None
 
+    # The launch may leave a group's pin (failed machine): stay off the siblings.
+    # Read before the destroy, so a failed read changes nothing.
+    sibling_offers, sibling_hosts = surge.sibling_occupancy(instance_spec, namespace, ref.name)
+
     # The old rental may still be running (e.g. WorkerUnhealthy fires while
     # the container is up). Destroy it first so we don't pay for two.
     old_id = instance_status.get("instanceId")
@@ -208,11 +218,17 @@ async def _recreate(
             # It may still be running; launching now would pay for two.
             raise kopf.TemporaryError(f"Destroy before recreate failed: {exc}", delay=60) from exc
         logger.info("Destroyed stale Vast.ai instance %s before recreate", old_id)
+        problem = ", ".join(sorted(current_problems(instance_status)))
+        if problem and machine_at_fault(instance_status):
+            await failed_machines.remember(namespace, instance_status, problem)
 
+    lost_offer = instance_status.get("offerId")
     try:
         result = await launch_instance(
             instance_spec, namespace,
             journal=operations.Journal(ref, operations.SERVING, instance_status),
+            exclude_offers=sibling_offers, exclude_hosts=sibling_hosts,
+            avoid_offers=set() if lost_offer is None else {int(lost_offer)},
             template=template,
         )
     except LaunchError as exc:

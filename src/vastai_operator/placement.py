@@ -14,6 +14,7 @@ without it exist. The country is already the first, server-side filter
 * soft: preferred subdivisions rank first; price breaks ties. A preferred
   offer above the ceiling is still rejected -- a preference never buys a
   more expensive machine than the budget.
+* excluded machines and hosts are rejected first, in every region.
 * fallback: ``fallbackRegions`` are tried, in order, only when the primary
   region has no acceptable offer; budget and unknown handling still apply and
   the region actually used is published in status.
@@ -192,6 +193,8 @@ REJECT_COUNTRY = "country not allowed"
 REJECT_SUBDIVISION = "subdivision not allowed"
 REJECT_UNKNOWN = "location unknown"
 REJECT_PRICE = "above maxHourlyCostUSD"
+REJECT_MACHINE = "machine excluded"
+REJECT_HOST = "host excluded"
 
 
 def parse_location(geolocation: str | None) -> tuple[str | None, str | None]:
@@ -227,6 +230,8 @@ class Placement:
     spread_by: tuple[str, ...] = ()
     max_hourly_cost: float | None = None
     fallback_regions: tuple[str, ...] = ()
+    exclude_machines: frozenset[int] = frozenset()
+    exclude_hosts: frozenset[int] = frozenset()
 
     @classmethod
     def from_spec(cls, spec: Mapping[str, Any]) -> Placement:
@@ -262,11 +267,13 @@ class Placement:
             spread_by=spread,
             max_hourly_cost=None if cost is None else float(cost),
             fallback_regions=fallbacks,
+            exclude_machines=frozenset(map(int, raw.get("excludeMachines") or ())),
+            exclude_hosts=frozenset(map(int, raw.get("excludeHosts") or ())),
         )
 
     def for_region(self, region: str) -> Placement:
-        """The same hard limits (budget, unknown handling, spread) in another
-        region. Preferences belong to the primary region and are dropped."""
+        """The same hard limits (budget, unknown handling, spread, exclusions) in
+        another region. Preferences belong to the primary region and are dropped."""
         countries, subdivisions = REGIONS[region]
         return Placement(
             region=region,
@@ -275,6 +282,8 @@ class Placement:
             reject_unknown=self.reject_unknown,
             spread_by=self.spread_by,
             max_hourly_cost=self.max_hourly_cost,
+            exclude_machines=self.exclude_machines,
+            exclude_hosts=self.exclude_hosts,
         )
 
     def search_countries(self) -> tuple[str, ...]:
@@ -286,6 +295,13 @@ class Placement:
         for region in self.fallback_regions:
             allowed.update(REGIONS[region][0])
         return tuple(sorted(allowed))
+
+    def excluded(self, offer: Any) -> str | None:
+        if getattr(offer, "machine_id", None) in self.exclude_machines:
+            return REJECT_MACHINE
+        if getattr(offer, "host_id", None) in self.exclude_hosts:
+            return REJECT_HOST
+        return None
 
     def reject_reason(
         self, country: str | None, subdivision: str | None, price: float
@@ -331,7 +347,9 @@ def place(offers: Iterable[Any], placement: Placement) -> tuple[list[Placed], Co
     rejected: Counter[str] = Counter()
     for offer in offers:
         country, subdivision = parse_location(offer.geolocation)
-        reason = placement.reject_reason(country, subdivision, offer.dph_total)
+        reason = placement.excluded(offer) or placement.reject_reason(
+            country, subdivision, offer.dph_total
+        )
         if reason:
             rejected[reason] += 1
             continue

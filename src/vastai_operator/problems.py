@@ -27,6 +27,9 @@ PROBLEMS = (
     OPERATION_BLOCKED,
 )
 
+# Part of the message when a rental runs another template than the one asked for.
+WRONG_TEMPLATE = "the rental runs template"
+
 # Vast.ai may drop a rental shortly before its end date.
 EXPIRY_TOLERANCE = dt.timedelta(minutes=5)
 
@@ -50,6 +53,21 @@ def lost_rental(status: dict[str, Any]) -> str:
         return INSTANCE_TERMINATED
     seen = parse_time(status.get("phaseTransitionTime")) or dt.datetime.now(dt.UTC)
     return RENTAL_EXPIRED if seen >= end - EXPIRY_TOLERANCE else INSTANCE_TERMINATED
+
+
+def machine_at_fault(status: dict[str, Any]) -> bool:
+    """Whether a rental that must be replaced failed because of its machine.
+
+    Not when it was outbid, its term ended or it got the wrong template. Nor
+    when it is gone from Vast.ai: nobody can tell who removed it.
+    """
+    message = str(status.get("message") or "")
+    if WRONG_TEMPLATE in message or "not found on vast.ai" in message.lower():
+        return False
+    if status.get("interruptible") and status.get("phase") == "Stopped":
+        return False
+    end = parse_time(status.get("rentalEndTime"))
+    return end is None or dt.datetime.now(dt.UTC) < end - EXPIRY_TOLERANCE
 
 
 def current_problems(status: dict[str, Any]) -> set[str]:

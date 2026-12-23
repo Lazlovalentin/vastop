@@ -24,7 +24,7 @@ from typing import Any, cast
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import operations, releases
+from .. import failed_machines, operations, releases
 from ..config import CONFIG
 from ..operations import Journal, Ref
 from ..placement import Placement, spread_key
@@ -117,7 +117,8 @@ def _child_offer(child: dict[str, Any]) -> int | None:
 
 @dataclass(frozen=True)
 class Pool:
-    """The Order's advertised offers, best-first, and its spread rule."""
+    """The Order's advertised offers, best-first with failed machines last, and
+    its spread rule."""
 
     offers: list[dict[str, Any]]
     spread_by: tuple[str, ...]
@@ -145,12 +146,13 @@ def _order_pool(namespace: str, order_name: str) -> Pool | None:
         )
     except k8s_client.ApiException:
         return None
-    offers = (order.get("status") or {}).get("matchingOffers") or []
+    status = order.get("status") or {}
+    offers = [o for o in status.get("matchingOffers") or [] if o.get("id") is not None]
     try:
         spread = Placement.from_spec(order.get("spec") or {}).spread_by
     except ValueError:
         spread = ()  # the Order controller reports the bad placement itself
-    return Pool([o for o in offers if o.get("id") is not None], spread)
+    return Pool(failed_machines.rank(offers, status), spread)
 
 
 def _child_spread_keys(child: dict[str, Any], pool: Pool) -> set[tuple[Any, ...]]:

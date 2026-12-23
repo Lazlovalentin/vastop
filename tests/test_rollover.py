@@ -292,7 +292,8 @@ async def test_replacement_that_never_gets_healthy_is_dropped(
     }
     spec = {"rollover": {}, "healthCheck": {"port": 8080}}
     await instance._finish_rollover(
-        spec, status, patch_obj, RolloverConfig.from_spec(spec), client, logger,
+        spec, status, patch_obj, RolloverConfig.from_spec(spec), client,
+        instance.Ref("default", "inst", "uid-1"), logger,
     )
     assert client.destroyed == [2222]
     assert "instanceId" not in patch_obj.status, "the old rental keeps serving"

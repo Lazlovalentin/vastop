@@ -20,6 +20,9 @@ spec:
     unknownLocation: reject
     spreadBy: [machineId, hostId]
     fallbackRegions: [us-central]
+    # Never rent these, not even in a fallback region. Running rentals stay.
+    excludeMachines: [12345]
+    excludeHosts: [678]
     maxHourlyCostUSD: 0.90
   maxResults: 30
 ---
