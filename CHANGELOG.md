@@ -5,6 +5,55 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## 0.11.0
+
+Apply the CRDs before the upgrade: Helm does not update them, and the API server
+drops the new fields until then.
+
+### Added
+
+- `VastInstance.spec.launchTimeoutSeconds` (1800 when unset). A rental that is not
+  Running in time has the problem `LaunchTimedOut`, with the alert
+  `VastInstanceLaunchTimedOut` and a runbook. With `restartPolicy: Always` the
+  operator moves it to another machine, and keeps it while no other machine is on
+  offer. VastAlert can recreate on `LaunchTimedOut`.
+- A VastOrder remembers machines whose rental failed (`status.failedMachines`).
+  Every launch through the order uses them last for 24 hours
+  (`config.failedMachineSeconds`, `0` turns it off).
+- `spec.placement.excludeMachines` and `excludeHosts` of a VastOrder: never rent
+  these. Running rentals are not touched.
+- Cost metrics: the hourly cost of every VastInstance, with a series of its own for
+  a replacement in flight, and the credit, hourly spend and autobilling threshold
+  of the account of the operator's own API key, read every 5 minutes
+  (`config.accountPollIntervalSeconds`).
+- Alerts `VastCreditLow` (credit for less than 48 hours), `VastCreditCritical`
+  (12 hours) and `VastCreditUnreadable`, with runbooks. They are on wherever
+  `metrics.prometheusRule.enabled` is.
+- Spend limits, off by default. `config.maxHourlyCostUSD` limits what all rentals of
+  a Vast.ai account cost per hour, also those the operator does not manage.
+  `spec.maxHourlyCostUSD` limits a VastInstanceGroup, replacements included. A launch
+  above a limit is refused and tried again; no rental is destroyed for it. It shows
+  in `status.spendLimit` and in the alert `VastSpendLimitReached`.
+
+### Changed
+
+- **Raise `launchTimeoutSeconds` for images that need more than 30 minutes to
+  start**, or their rentals are reported and, with self-healing, moved.
+- `status.actualCostPerHour` of a stopped rental is its storage price, and it is
+  updated at once when a replacement takes over.
+- With a spend limit set, a restart or recreate keeps the old rental while the order
+  has no offer. Leave room for one more machine (`maxSurge` per group), or blue-green
+  updates and pre-expiry rollovers are refused.
+
+### Fixed
+
+- Self-healing no longer goes back and forth between two broken machines.
+- A VastAlert recreate no longer takes an offer or, with `spreadBy`, a host of
+  another replica of the group, and no longer replaces a rental that recovered
+  before the recreate started.
+- A rental whose host has not reported a status yet is shown as Creating, not
+  Running.
+
 ## 0.10.0
 
 ### Added

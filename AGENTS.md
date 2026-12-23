@@ -28,7 +28,9 @@ cloud:
   preset (`us-east`/`us-central`/`us-west`/`us`/`ca-east`/`ca-west`/`eu`),
   `allowedCountries`/`allowedSubdivisions` (hard), `preferredSubdivisions`
   (soft, ranked first, never above budget), `unknownLocation: reject`,
-  `maxHourlyCostUSD`, `spreadBy: [machineId, hostId]` (enforced by the group)
+  `maxHourlyCostUSD`, `excludeMachines`/`excludeHosts` (hard, also in the
+  fallback regions, checked again at launch by `placement.without_excluded`),
+  `spreadBy: [machineId, hostId]` (enforced by the group)
   and `fallbackRegions` (tried in order only when the primary has zero
   acceptable offers). Countries stay the server-side filter (the search asks
   for the union of the region's and the fallbacks' countries). Status gains
@@ -403,6 +405,41 @@ required before changing behavior:
     `api.py` returns only whitelisted fields, because a create answers with the
     tunnel secret. The chart installs it; there are no raw manifests for it.
 
+5p. **`launch_timeout.py`** — `verdict` decides on freshly read Vast.ai state
+    whether a rental is late and stores `status.launchTimedOut`; `problems.py`
+    only reads that field. `lastRunningInstanceId` marks a rental that ran
+    before: when it loads again it gets the whole limit from
+    `phaseTransitionTime`. `elsewhere` returns the exclusions (own offer and
+    machine, siblings) for the replacement and raises TemporaryError before the
+    destroy when no other machine is on offer.
+
+5q. **`failed_machines.py`** — `VastOrder.status.failedMachines`. `remember` is
+    called after the destroy of a rental that failed, only if
+    `problems.machine_at_fault` agrees; `rank` puts these machines last in
+    `resolver.fetch_order_candidates` and in the group's pool. The match is on
+    the machine, not the host. Only this module writes the list
+    (compare-and-swap); the Order handler must not, or it would drop entries.
+
+5r. **`account.py`** + **`cost.py`** — credit and spend of the account of the
+    operator's own key. `account.start()` runs after the Lease is won and polls
+    every `VAST_ACCOUNT_POLL_INTERVAL`; a scrape only reads the last reading. A
+    Vast.ai failure never fails the scrape: the reading is dropped after an hour,
+    `vastop_account_last_success_timestamp_seconds` stays. `cost.rental_cost` is
+    the one place that knows what a listed rental costs.
+
+5s. **`spend.py`** — ceilings on the hourly cost (`CONFIG.max_hourly_cost_usd`,
+    `VastInstanceGroup.spec.maxHourlyCostUSD` via `spec.surge`).
+    `launch_instance` opens a `Budget` after `Journal.open` and calls `claim`
+    per offer; check and claim have no `await` in between. A create that is not
+    listed yet counts through the claim, and for a new leader through
+    `status.operation.costPerHour`; read these records before a fresh listing,
+    never after it. `launcher.check_budget` is the same check
+    before a destroy: it subtracts the rental that is given up, reserves the
+    room and returns the offers for `launch_instance(offers=)`.
+    `spend.committed_cost` counts a stopped rental in full, `cost.hourly_cost`
+    only its storage. `offer_price` adds the template's disk: an offer is priced
+    with 5 GB, and a bid has no storage in it at all.
+
 5h. **`placement.py`** — kopf-free region/country/subdivision rules for
     `VastOrder.spec.placement`; `place_with_fallback(offers, placement)`
     returns accepted (best-first), rejection counts and the region used.
@@ -445,7 +482,8 @@ required before changing behavior:
 6. **`config.py`** — `CONFIG` (an `OperatorConfig`) is the single source of
    runtime knobs. Reads `VAST_SYNC_INTERVAL`, `VAST_SEARCH_TIMEOUT`,
    `VAST_ORDER_REFRESH`, `VAST_HEALTH_PROBE_INTERVAL`, `VAST_TEMPLATE_MODE`,
-   `VAST_RELEASE_POLICY` from env. Don't add
+   `VAST_RELEASE_POLICY`, `VAST_ACCOUNT_POLL_INTERVAL`, `VAST_FAILED_MACHINE_SECONDS`,
+   `VAST_MAX_HOURLY_COST_USD` from env. Don't add
    ad-hoc env reads elsewhere.
 
 7. **`deploy/crds/*.yaml`** — schemas. Any new spec field must be added to
@@ -562,6 +600,9 @@ and is set directly by the handler.
   version, a GPU job, certificate and tunnel from inside the rental, a killed
   worker with alert, recreate and resolve; and a bid rental with a rollover and a
   lost bid.
+- `tests/e2e_kind/test_rental_safety.py` covers launch timeout, failed machines and
+  spend limits in kind, `test_real_vast_safety.py` the limit, price and credit
+  metrics on real Vast.ai. `tests/test_spend*.py` need `spend.reset()` per test.
 - `tests/e2e_kind/test_alertmanager.py` installs kube-prometheus-stack and a
   webhook receiver: alerts must arrive and resolve. Use a kind cluster of its
   own. `tests/test_prometheus_rules.py` renders the chart and runs `promtool`
@@ -572,6 +613,21 @@ and is set directly by the handler.
 
 ## Things that will bite you
 
+- **Every path that destroys before it launches calls `check_budget` first**,
+  after `releases.prepare`, with the same exclusions as the launch, and passes the
+  offers on. A refusal after the destroy leaves no serving rental.
+- **A new path that replaces a failed rental must call `failed_machines.remember`**
+  after the destroy and before the launch. A new reason that is not the machine's
+  fault belongs in `problems.machine_at_fault`.
+- **Vast.ai cuts the disk to what the machine has.** Asked for 100 GB, a rental got
+  46.8 GB and no error (seen live 2026-12-23). The VastOrder must ask for at least the
+  disk of the template (`diskGB`, 32 by default); the operator does not compare them.
+- **Never compute a launch timeout from the stored phase.** After a downtime of the
+  operator the rental may be running by now.
+- **The user endpoint returns personal data.** Never log its answer, an error text
+  of the account poll or a traceback.
+- **A lost rental leaves `actualCostPerHour` in status.** Check
+  `problems.rental_gone` before using it.
 - **Templates are read-only by default** (`VAST_TEMPLATE_MODE=preserve`). The
   template write methods of `VastClient` refuse in that mode. `tests/conftest.py`
   sets `manage` for the old tests; processes started by a test need it in their
