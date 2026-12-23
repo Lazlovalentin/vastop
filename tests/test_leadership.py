@@ -471,3 +471,25 @@ async def test_operator_without_a_lease_is_active(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(leadership, "_started", False)
     await leadership.start(dataclasses.replace(CONFIG, lease_namespace=""))
     assert leadership.is_active()
+
+
+def test_api_errors_do_not_look_like_a_free_or_a_taken_lease(
+    api: LeaseApi, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _broken(*_: Any, **__: Any) -> Any:
+        raise ApiException(status=500)
+
+    a = _elector(api, clock, "a")
+    for call in ("create_namespaced_lease", "read_namespaced_lease"):
+        with monkeypatch.context() as mp:
+            mp.setattr(api, call, _broken)
+            with pytest.raises(ApiException):
+                a.try_acquire()
+    assert api.lease is None
+    with pytest.raises(NotLeaderError):
+        a.guard()
+
+
+async def test_stop_without_a_lease_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(leadership, "_elector", None)
+    await leadership.stop()

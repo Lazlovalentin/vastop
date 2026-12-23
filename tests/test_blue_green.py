@@ -436,3 +436,19 @@ async def test_first_launch_keeps_its_own_pin_and_skips_siblings(
     )
     assert seen["exclude_offers"] == {6}
     assert seen["exclude_hosts"] == {("hostId", 8)}
+
+
+async def test_failed_green_of_an_unknown_offer_blames_no_offer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vastai_operator.handlers import instance
+
+    client = _Client({1111: _state(1111), 2222: _stuck(2222)})
+    patch = _Patch()
+    await instance._maybe_rollover(
+        spec=BG_SPEC, status=_in_flight(launched_ago=60) | {"rolloverOfferId": None},
+        patch=patch, state=_state(1111), client=client,
+        ref=instance.Ref("default", "inst", "uid-1"), logger=logger,
+    )
+    assert client.destroyed == [2222]
+    assert patch.status["replacementFailedOffers"] == []

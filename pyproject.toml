@@ -75,6 +75,6 @@ source = ["vastai_operator"]
 branch = true
 
 [tool.coverage.report]
-fail_under = 96
+fail_under = 99
 show_missing = true
 skip_covered = true

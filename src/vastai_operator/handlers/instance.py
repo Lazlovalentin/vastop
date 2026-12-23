@@ -1238,9 +1238,9 @@ async def _finish_rollover(
 
     The old rental is kept alive until the replacement reports healthy —
     unless the old one already expired, in which case the replacement is
-    promoted as-is (better a booting worker than none). A blue-green
-    replacement that misses updateStrategy.timeoutSeconds is destroyed and
-    the old rental keeps serving.
+    promoted as-is (better a booting worker than none). A replacement that
+    misses updateStrategy.timeoutSeconds is destroyed and the old rental keeps
+    serving: a blue-green update ends there, a pre-expiry one tries another offer.
     """
     new_id = int(status["rolloverInstanceId"])
     reason = _rollover_reason(spec, status)
@@ -1266,8 +1266,7 @@ async def _finish_rollover(
     old_state = await client.get_instance(old_id) if old_id is not None else None
 
     if not ready and old_state is not None:
-        if reason == REASON_BLUE_GREEN:
-            await _abort_if_timed_out(spec, status, patch, client, new_id, logger)
+        await _abort_if_timed_out(spec, status, patch, client, new_id, reason, logger)
         return  # old still alive; keep waiting for the replacement
 
     if old_state is not None and old_id is not None:
@@ -1298,12 +1297,18 @@ async def _abort_if_timed_out(
     patch: kopf.Patch,
     client: VastClient,
     new_id: int,
+    reason: str,
     logger: logging.Logger,
 ) -> None:
-    """Give up a blue-green replacement that missed updateStrategy.timeoutSeconds."""
+    """Give up a replacement that missed updateStrategy.timeoutSeconds."""
     timeout = UpdateStrategy.from_spec(spec).timeout_seconds
     elapsed = seconds_since(status.get("rolloverLaunchTime"))
     if elapsed is None or elapsed <= timeout:
+        return
+    if reason != REASON_BLUE_GREEN:
+        await _drop_failed_replacement(
+            status, patch, client, new_id, reason, f"not ready within {timeout}s", logger
+        )
         return
     old_id = status.get("instanceId")
     logger.warning(

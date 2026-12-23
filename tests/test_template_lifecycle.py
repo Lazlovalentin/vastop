@@ -548,3 +548,46 @@ def test_docker_login_rejects_malformed_json() -> None:
 
     with _pytest.raises(kopf.PermanentError):
         docker_login_from_config("not json", None)
+
+
+def test_hash_and_id_may_be_in_different_parts_of_the_answer() -> None:
+    from vastai_operator.handlers.template import _extract_hash
+
+    assert _extract_hash({"hash_id": "h", "template": {"hash_id": "x", "id": "7"}}) == ("h", 7)
+    assert _extract_hash({"new": {"template_hash": "h"}}) == ("h", None)
+
+
+async def test_new_hash_without_an_id_does_not_keep_the_old_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old id next to the new hash would delete the wrong template later."""
+    from tests.template_fakes import FakeTemplateClient
+    from vastai_operator.handlers import template
+
+    class _NoId(FakeTemplateClient):
+        async def create_template(self, **kwargs: Any) -> dict[str, Any]:
+            raw = await super().create_template(**kwargs)
+            return {"hash_id": template._extract_hash(raw)[0]}
+
+    monkeypatch.setattr(template, "resolve_api_key", lambda spec, ns: "k")
+    monkeypatch.setattr(template, "VastClient", lambda **_: _NoId())
+    patch_obj = _Patch()
+    await template.on_create(
+        spec={"image": "ubuntu:22.04", "runtype": "ssh"}, meta={"generation": 2},
+        patch=patch_obj, namespace="default", name="t", logger=logging.getLogger("test"),
+    )
+    assert patch_obj.status["vastTemplateHash"]
+    assert patch_obj.status["vastTemplateId"] is None
+
+
+async def test_create_template_jupyter_flag() -> None:
+    from vastai_operator.vast_client import VastClient
+
+    client = VastClient(api_key="test")
+    await client.create_template(
+        name="nb", image="ubuntu:22.04", runtype="jupyter", disk_gb=16, env=None, ports=None,
+        onstart=None, description=None, private=True, image_login=None,
+    )
+    kwargs = client._sdk.last_create_template_kwargs  # type: ignore[attr-defined]
+    assert kwargs["jupyter"] is True
+    assert "ssh" not in kwargs

@@ -205,8 +205,8 @@ def _write_registered(
     adopted: bool,
 ) -> None:
     patch.status["vastTemplateHash"] = hash_id
-    if template_id is not None:
-        patch.status["vastTemplateId"] = template_id
+    # Also when unknown: the id of the previous template must not stay with this hash.
+    patch.status["vastTemplateId"] = template_id
     patch.status["specHash"] = spec_hash(normalize_request(kwargs))
     patch.status["syncedGeneration"] = generation
     patch.status["lastSyncTime"] = _now()

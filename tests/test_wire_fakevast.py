@@ -17,7 +17,7 @@ import pytest
 
 from tests.fakevast.server import FakeVast, serve
 from vastai_operator import vast_client
-from vastai_operator.vast_client import VastAPIError, VastClient
+from vastai_operator.vast_client import OfferFilters, VastAPIError, VastClient
 
 
 def _real_vastai() -> Any:
@@ -328,3 +328,38 @@ async def test_search_asks_for_a_large_page(fake: FakeVast) -> None:
     body = searches[-1]["body"] or {}
     query = body.get("q", body) if isinstance(body, dict) else {}
     assert int(query.get("limit", 0)) == SEARCH_LIMIT
+
+
+async def test_every_order_filter_is_known_to_the_sdk(fake: FakeVast) -> None:
+    """The SDK refuses a query with a field outside its own list."""
+    client = VastClient(api_key="k")
+    await client.search_offers(OfferFilters(
+        gpu_names=("RTX_4090", "RTX_5090"), min_gpu_ram_gb=24, min_cpu_cores=8, min_ram_gb=32,
+        min_download_mbps=None, min_upload_mbps=10, min_cpu_ghz=2.5, min_reliability=0.9,
+        countries=("US", "CA"), min_price_per_hour=0.01, max_price_per_hour=1,
+        rental_type="interruptible",
+    ))
+    sent = next(c["body"] for c in fake.calls if "bundles" in c["path"] or "search" in c["path"])
+    assert sent["cpu_ghz"] == {"gte": "2.5"}
+    assert sent["cpu_ram"] == {"gte": 32000.0}
+    assert "inet_down" not in sent
+    assert sent["type"] == "bid"
+
+
+async def test_create_without_an_image_leaves_it_to_the_template(fake: FakeVast) -> None:
+    client = VastClient(api_key="k", owner_uid="uid-1")
+    await client.create_instance(
+        offer_id=1, image=None, disk_gb=8, env=None, onstart=None, ssh_key=None,
+        template_hash_id="hash",
+    )
+    assert _asks(fake)[0]["body"]["template_hash_id"] == "hash"
+
+
+async def test_a_recent_listing_is_shared(
+    fake: FakeVast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(vast_client, "_inventory", {})
+    first = await VastClient(api_key="k").list_instances()
+    assert await VastClient(api_key="k").list_instances(max_age=60) is first
+    assert await VastClient(api_key="other").list_instances(max_age=60) is not first
+    assert await VastClient(api_key="k").list_instances() is not first

@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import logging
-from typing import Any
+from typing import Any, NoReturn
 
 import kopf
 
@@ -90,6 +90,20 @@ def _effective_bid(spec: dict[str, Any], filters: OfferFilters) -> float | None:
     return filters.max_price_per_hour
 
 
+def _refuse_without_bid(patch: kopf.Patch) -> NoReturn:
+    """Vast.ai rents on-demand, at the full price, when a request has no bid."""
+    message = "An interruptible rental needs rental.bidPricePerHour or price.maxPerHour"
+    patch.status["phase"] = "Failed"
+    patch.status["message"] = message
+    # Offers of an earlier search must not be launched either.
+    patch.status["matchingOffers"] = []
+    patch.status["matchCount"] = 0
+    patch.status["cheapestOfferId"] = None
+    patch.status["cheapestPricePerHour"] = None
+    patch.status["effectiveBidPerHour"] = None
+    raise kopf.PermanentError(message)
+
+
 async def _refresh_offers(
     spec: dict[str, Any],
     patch: kopf.Patch,
@@ -102,8 +116,10 @@ async def _refresh_offers(
         patch.status["phase"] = "Failed"
         patch.status["message"] = f"Invalid placement: {exc}"
         raise kopf.PermanentError(str(exc)) from exc
-    client = _client_for(spec, namespace)
     filters = _with_placement_countries(_filters_from_spec(spec), placement)
+    if filters.rental_type == "interruptible" and not _effective_bid(spec, filters):
+        _refuse_without_bid(patch)
+    client = _client_for(spec, namespace)
     rental_in_use = filters.rental_type
     fell_back = False
     try:
@@ -135,8 +151,10 @@ async def _refresh_offers(
     patch.status["regionInUse"] = outcome.region_in_use
     patch.status["fellBackToRegion"] = outcome.fell_back
     patch.status["rejectedOffers"] = dict(sorted(outcome.rejected.items()))
+    # Without None: the API server drops null inside a list, and kopf then warns
+    # on every search that the stored status differs.
     patch.status["matchingOffers"] = [
-        {
+        {key: value for key, value in {
             "id": p.raw.id,
             "gpuName": p.raw.gpu_name,
             "numGpus": p.raw.num_gpus,
@@ -154,7 +172,7 @@ async def _refresh_offers(
             "preferred": p.preferred,
             "machineId": p.raw.machine_id,
             "hostId": p.raw.host_id,
-        }
+        }.items() if value is not None}
         for p in trimmed_placed
     ]
     patch.status["matchCount"] = len(trimmed)

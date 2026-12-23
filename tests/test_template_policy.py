@@ -276,3 +276,9 @@ def test_spec_hash_is_stable_and_sensitive() -> None:
     assert a != spec_hash(normalize_request(_kwargs(image="reg.example.com/w:v2")))
     assert a != spec_hash(normalize_request(_kwargs(env={"ROLE": "onnx", "PORT": "8081"})))
     assert len(a) == 64
+
+
+def test_docker_options_the_operator_does_not_know_are_skipped() -> None:
+    env, ports = parse_docker_options("--gpus all -e A=1 -p 70000-70010:x -p 80:8080/udp -e")
+    assert env == {"A": "1"}
+    assert ports == [8080]

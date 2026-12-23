@@ -8,7 +8,6 @@ From the published OCI chart (GitHub Container Registry):
 
 ```bash
 helm install vastai-operator oci://ghcr.io/lazlovalentin/vastai-operator \
-  --version 0.2.0 \
   --namespace vastai-operator-system --create-namespace
 ```
 
@@ -37,7 +36,7 @@ helm upgrade vastai-operator deploy/helm/vastai-operator -n vastai-operator-syst
 
 ## CRDs
 
-The seven CRDs ship under `crds/`. Helm installs them on first `helm install`
+The CRDs ship under `crds/`. Helm installs them on first `helm install`
 but **does not upgrade them** on `helm upgrade` (standard Helm behaviour). When
 the CRD schema changes, re-apply manually:
 
@@ -49,7 +48,7 @@ kubectl apply -f deploy/crds/
 
 | Key | Default | Notes |
 |-----|---------|-------|
-| `replicaCount` | `1` | Keep at 1 — kopf peering not configured. |
+| `replicaCount` | `1` | One replica works, the others stand by (Lease). |
 | `image.repository` | `vastai-operator` | Operator image. |
 | `image.tag` | `""` | Falls back to `Chart.AppVersion`. |
 | `config.syncIntervalSeconds` | `60` | `VAST_SYNC_INTERVAL`. |

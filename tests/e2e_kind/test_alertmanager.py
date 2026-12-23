@@ -86,8 +86,7 @@ def _deploy_recorder(cluster: Cluster) -> None:
     )
 
 
-@pytest.fixture(scope="module")
-def alerts(cluster: Cluster) -> Iterator[Alerts]:
+def _deploy_monitoring(cluster: Cluster) -> None:
     _deploy_recorder(cluster)
     cluster.helm(
         "upgrade", "--install", "kps", "kube-prometheus-stack",
@@ -95,6 +94,11 @@ def alerts(cluster: Cluster) -> Iterator[Alerts]:
         "--version", STACK_VERSION, "-n", MONITORING_NS, "--create-namespace",
         "-f", str(HERE / "monitoring-values.yaml"), "--wait", "--timeout", "8m",
     )
+
+
+@pytest.fixture(scope="module")
+def alerts(cluster: Cluster) -> Iterator[Alerts]:
+    _deploy_monitoring(cluster)
     # Tests scale the Deployment with kubectl, which Helm 4 refuses to overwrite.
     cluster.helm("uninstall", "vastop", "-n", SYSTEM_NS, "--ignore-not-found", "--wait")
     # Two replicas: the standby is scraped as well and must not add alerts.

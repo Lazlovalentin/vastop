@@ -149,7 +149,7 @@ vastai-operator run --standalone --all-namespaces --verbose
 # Tests (pytest-asyncio in auto mode; see pyproject.toml)
 pytest
 pytest tests/test_handlers.py::test_instance_on_create_resolves_refs_and_launches
-pytest --cov   # line + branch coverage; fails under 96% (CI runs this)
+pytest --cov   # line + branch coverage; fails under 99% (CI runs this)
 
 # Lint + types
 ruff check src tests
@@ -557,6 +557,11 @@ and is set directly by the handler.
 - `tests/e2e_kind/test_p02_enrollment.py` issues, renews and revokes worker
   certificates with a real cert-manager. It is skipped unless the cluster has the
   `gpu-worker` issuer and its CertificateRequestPolicy.
+- `tests/e2e_kind/test_real_vast_flow.py` is the whole life of a rental on real
+  Vast.ai and Cloudflare (6-7 minutes, a few cents): CI publisher, launch by
+  version, a GPU job, certificate and tunnel from inside the rental, a killed
+  worker with alert, recreate and resolve; and a bid rental with a rollover and a
+  lost bid.
 - `tests/e2e_kind/test_alertmanager.py` installs kube-prometheus-stack and a
   webhook receiver: alerts must arrive and resolve. Use a kind cluster of its
   own. `tests/test_prometheus_rules.py` renders the chart and runs `promtool`
@@ -603,6 +608,8 @@ and is set directly by the handler.
 - **Never clear `status.operation` through the kopf patch alone.** `settle`
   removes an abandoned record on the API server itself, because the launch
   that follows re-reads the live object and refuses while it is there.
+- **No `None` inside a list in a status.** The API server drops nulls there, and
+  kopf then warns that the stored status differs.
 - **No CRD default for `managementPolicy`.** A default would appear in the
   diff of every existing object after the CRD upgrade.
 - **Kopf finalizer.** `settings.persistence.finalizer = "vast.ai/instance-finalizer"`
@@ -847,32 +854,10 @@ These have been exercised end-to-end against a real Vast.ai account.
   `template_id`, `host_id`, `machine_id`, `geolocation`. Template readback
   returns registry login user/pass in clear text — never log it.
 
-## TODO (not finished in the 2026-06-12 session)
+## Not verified on real Vast.ai
 
-- **Live rollover e2e.** Graceful pre-expiry rollover is fully unit- and
-  controller-chain-tested (`tests/test_rollover.py`,
-  `tests/test_e2e_recreate.py`) but never run against a real fixed-term
-  Vast.ai rental. Confirm `show_instance.end_date` is populated for an
-  interruptible/reserved rental and that the 10-min window triggers a real
-  replacement launch + health-gated swap. Cost: two overlapping rentals for
-  the handoff window.
-- **Live bid-instance launch e2e.** Bid *search* is live-verified; actually
-  renting an interruptible offer (`create_instance` with `price=`),
-  confirming `is_bid=true`, and observing what an outbid/pause looks like in
-  `actual_status` (so `_classify_event` maps it sensibly — today it would
-  land on `InstanceStopped` at best) has not been done with real money yet.
-- **Guard interruptible Orders without a price.** If `rental.type:
-  interruptible` is set but neither `rental.bidPricePerHour` nor
-  `price.maxPerHour` is, `effectiveBidPerHour` is null and launch places no
-  bid (SDK `price=None`). Add a handler-side `PermanentError` or CRD CEL
-  validation requiring one of the two.
-- **WorkerUnhealthy recreate against real Vast.ai.** Alert delivery and
-  resolve run end-to-end in kind against fakevast
-  (`tests/e2e_kind/test_alertmanager.py`); the recreate of an unhealthy worker
-  has not been run with a real rental.
-- **Pre-upgrade instances lack `status.lastLaunchTime`**, so
-  `healthCheck.initialDelaySeconds` is skipped for them and probing starts
-  immediately. Harmless (threshold still applies) but worth backfilling on
-  first sync if it ever bites.
-- **README.md (repo root)** still describes the old flat VastOrder spec; the
-  examples README is updated, the root one is not.
+- A rental that reaches its end date while the operator waits for a replacement.
+- An answer of the worker through its public tunnel name: the zone used for the
+  tests challenges clients that are not browsers. The connector inside a rental
+  does connect.
+- A pull from a private registry through a template that CI published.

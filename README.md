@@ -1,35 +1,34 @@
 # vastai-operator
 
-A Kubernetes operator that provisions and manages GPU instances on
-[Vast.ai](https://vast.ai) declaratively, via a `VastInstance` custom resource.
+A Kubernetes operator that rents and manages GPU instances on
+[Vast.ai](https://vast.ai) from custom resources.
 
 Built with [Kopf](https://kopf.readthedocs.io/) and the
 [`vastai`](https://github.com/vast-ai/vast-cli) Python SDK.
 
-## What it does
+## Resources
 
-You apply a `VastInstance` manifest describing the GPU, image, and constraints
-you want. The operator:
+| Kind | What it is |
+|---|---|
+| `VastOrder` | A search for offers (GPU, price, location), repeated on a timer. Rents nothing. |
+| `VastInstance` | One rental: a template on the best offer of an order. Health checks, blue-green updates, replacement before the end date, self-healing. |
+| `VastInstanceGroup` | Several `VastInstance`s of one order, spread over offers, machines or hosts. |
+| `VastAlert` | Recreates the rental of an instance on chosen events. |
+| `VastTemplate` | A Vast.ai template managed from the cluster. Optional: templates that CI publishes are found by name and version. |
+| `VastEnvVar` | An account-level environment variable of Vast.ai. |
 
-1. Searches Vast.ai for matching rentable offers.
-2. Picks the cheapest one within your `maxPricePerHour`.
-3. Creates the instance with your image, env, and `onstart` script.
-4. Keeps `.status` reconciled with the real instance state (IP, SSH port,
-   price, phase) on a periodic timer.
-5. Destroys the instance when you `kubectl delete` the resource.
+`VastEnrollment` and `VastTunnel` are written by the operator itself when the
+chart values `enrollment` and `cloudflare` are on.
 
-Spec changes to image / GPU / disk trigger a destroy + recreate (controlled by
-`spec.recreateOnSpecChange`).
+Deleting a `VastInstance` destroys its rental.
 
 ## Quick start
 
 ### Helm (recommended)
 
 ```bash
-helm install vastai-operator deploy/helm/vastai-operator \
-    --namespace vastai-operator-system --create-namespace \
-    --set image.repository=registry.example.com/vastai-operator \
-    --set image.tag=0.1.0
+helm install vastai-operator oci://ghcr.io/lazlovalentin/vastai-operator \
+    --namespace vastai-operator-system --create-namespace
 ```
 
 See [deploy/helm/vastai-operator/README.md](deploy/helm/vastai-operator/README.md)
@@ -48,12 +47,17 @@ kubectl apply -f deploy/deployment.yaml
 kubectl -n default create secret generic vastai-credentials \
     --from-literal=VAST_API_KEY=YOUR_KEY
 
-# 3. Apply an example VastInstance
-kubectl apply -f deploy/examples/vastinstance-example.yaml
+# 3. Apply a template, an order and an instance. This rents a machine.
+kubectl apply -f deploy/examples/03-template-pytorch.yaml
+kubectl apply -f deploy/examples/05-order-rtx4090.yaml
+kubectl apply -f deploy/examples/06-instance.yaml
 
 # 4. Watch it
-kubectl get vastinstances -w
+kubectl get vastorders,vastinstances -w
 ```
+
+The operator writes `VastTemplate`s to Vast.ai only with `VAST_TEMPLATE_MODE=manage`
+(chart value `config.templateMode`).
 
 ## Alerts
 
@@ -80,25 +84,31 @@ ruff check src tests
 mypy src
 ```
 
-## VastInstance spec
+## Example
 
-| Field                  | Type     | Default      | Notes                                              |
-|------------------------|----------|--------------|----------------------------------------------------|
-| `image`                | string   | (required)   | Docker image to run.                               |
-| `gpuName`              | string   | any          | e.g. `RTX_4090`, `H100_SXM`.                       |
-| `numGpus`              | int      | `1`          |                                                    |
-| `diskGB`               | int      | `32`         |                                                    |
-| `minDownloadMbps`      | number   | `100`        | Filter for slow nodes.                             |
-| `maxPricePerHour`      | number   | unbounded    | USD; offer rejected above this.                    |
-| `rentalType`           | enum     | `on-demand`  | `on-demand` or `interruptible`.                    |
-| `env`                  | map      | `{}`         | Passed as `-e KEY=VALUE` to the container.         |
-| `onstart`              | string   | empty        | Shell script run at instance boot.                 |
-| `sshKey`               | string   | empty        | Authorized SSH public key.                         |
-| `recreateOnSpecChange` | bool     | `true`       | Destroy + recreate when image/gpu/disk changes.    |
-| `apiKeySecretRef`      | object   | env fallback | `{ name, key }` of a Secret with `VAST_API_KEY`.   |
+```yaml
+apiVersion: vast.ai/v1alpha1
+kind: VastOrder
+metadata: {name: rtx4090}
+spec:
+  gpu: {names: [RTX_4090], count: 1}
+  price: {maxPerHour: 0.60}
+  placement: {region: eu}
+---
+apiVersion: vast.ai/v1alpha1
+kind: VastInstance
+metadata: {name: worker}
+spec:
+  templateRef: {name: media-5090, version: "0.0.1"}
+  orderRef: {name: rtx4090}
+  healthCheck: {port: 8080, path: /healthz}
+  updateStrategy: {type: BlueGreen}
+```
 
-Status fields: `phase`, `instanceId`, `offerId`, `publicIp`, `sshPort`,
-`actualCostPerHour`, `message`.
+`templateRef.version` needs the chart value `releasePolicy`; see
+[docs/migrate-to-template-versions.md](docs/migrate-to-template-versions.md).
+Every field is described in the CRDs (`kubectl explain vastinstance.spec`); more
+manifests are in [deploy/examples](deploy/examples/README.md).
 
 ## License
 

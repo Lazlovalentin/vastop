@@ -487,3 +487,22 @@ async def test_recreate_destroys_old_instance_first(
     assert new_id == 999
     assert obj["status"].get("workerHealthy") is None
     assert obj["status"]["healthFailureCount"] == 0
+
+
+async def test_probe_starts_after_the_initial_delay(
+    monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
+) -> None:
+    from vastai_operator.handlers import instance
+
+    async def _ok(url: str, *, timeout_seconds: float = 5.0) -> tuple[bool, str]:
+        return True, "HTTP 200"
+
+    monkeypatch.setattr(instance, "probe", _ok)
+    launched = (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=121)).isoformat()
+    await instance.probe_health(
+        name="inst", uid="uid-inst",
+        spec={"healthCheck": {"port": 8080, "initialDelaySeconds": 120}},
+        status=_running_status(lastLaunchTime=launched),
+        patch=patch_obj, namespace="default", logger=logging.getLogger("t"),
+    )
+    assert patch_obj.status["workerHealthy"] is True

@@ -213,8 +213,16 @@ def fetch_order_candidates(
     replacement) or just left (a restart): the whole pool is used instead.
     """
     order = _read_order(namespace, name)
+    published = order.get("status") or {}
+    if published.get("rentalTypeInUse") == "interruptible" and not published.get(
+        "effectiveBidPerHour"
+    ):
+        # Without a bid Vast.ai would rent on-demand, at the full price.
+        raise kopf.TemporaryError(
+            f"VastOrder {namespace}/{name} is interruptible but has no bid price", delay=60
+        )
     offers = [
-        o for o in _published_offers(order.get("status") or {})
+        o for o in _published_offers(published)
         if not _on_excluded_host(o, exclude_hosts)
     ]
     if offer_id is not None and int(offer_id) not in {*exclude, *avoid}:

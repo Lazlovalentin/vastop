@@ -342,3 +342,11 @@ def test_siblings_are_listed_by_group_label(monkeypatch: pytest.MonkeyPatch) -> 
     fake.add("vastinstances", _child("other-0", "other", 11))
     monkeypatch.setattr(surge.k8s_client, "CustomObjectsApi", lambda: fake)
     assert [s["metadata"]["name"] for s in surge._list_siblings("default", "grp")] == ["grp-0"]
+
+
+def test_child_pinned_to_an_offer_that_left_occupies_no_known_host() -> None:
+    from vastai_operator.handlers.group import Pool, _child_spread_keys
+
+    pool = Pool([{"id": 1, "hostId": 7}], ("hostId",))
+    assert _child_spread_keys({"spec": {"orderRef": {"offerId": 1}}}, pool) == {("hostId", 7)}
+    assert _child_spread_keys({"spec": {"orderRef": {"offerId": 2}}}, pool) == set()

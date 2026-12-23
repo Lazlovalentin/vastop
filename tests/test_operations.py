@@ -1152,3 +1152,10 @@ async def test_settle_during_an_outage_is_retried(
     assert "operationBlocked" not in world.status
     await world.run(instance.sync_status)
     assert list(world.rentals) == [world.status["instanceId"]]
+
+
+async def test_update_before_the_first_launch_leaves_it_to_on_create(world: World) -> None:
+    diff = [kopf.DiffItem(kopf.DiffOperation.CHANGE, ("spec", "orderRef", "name"), "a", "ord")]
+    await world.run(instance.on_update, diff=diff)
+    assert world.creates() == 0
+    assert "instanceId" not in world.status

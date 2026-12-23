@@ -712,3 +712,20 @@ def test_main_serves_with_the_cluster_configuration(
 def test_main_needs_a_trust_domain() -> None:
     with pytest.raises(SystemExit, match="TRUST_DOMAIN"):
         enrollment_service.main()
+
+
+def test_unreadable_certificate_request_is_not_a_missing_one(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service.record()
+    read = service.k8s.get_namespaced_custom_object
+
+    def _requests_down(**kw: Any) -> Any:
+        if kw["plural"] == REQUESTS:
+            raise ApiException(status=500)
+        return read(**kw)
+
+    monkeypatch.setattr(service.k8s, "get_namespaced_custom_object", _requests_down)
+    code, answer, _ = service.enroll(make_csr(uri(RENTAL)))
+    assert (code, answer) == (503, {"message": "try again later"})
+    assert not service.k8s.created

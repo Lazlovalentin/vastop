@@ -6,9 +6,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import kopf
 import pytest
 
-from tests.fake_k8s import OpenJournal
+from tests.fake_k8s import FakeK8s, OpenJournal
 from vastai_operator.vast_client import Offer, OfferFilters
 
 
@@ -223,6 +224,7 @@ async def test_interruptible_falls_back_to_on_demand(
     await order.on_create(
         spec={
             "gpu": {"names": ["RTX_4090"]},
+            "price": {"maxPerHour": 0.5},
             "rental": {"type": "interruptible", "fallbackToOnDemand": True},
         },
         patch=patch_obj,
@@ -250,6 +252,7 @@ async def test_interruptible_falls_back_when_placement_rejects_every_bid(
         spec={
             "gpu": {"names": ["RTX_4090"]},
             "placement": {"maxHourlyCostUSD": 0.5},
+            "price": {"maxPerHour": 1.0},
             "rental": {"type": "interruptible", "fallbackToOnDemand": True},
         },
         patch=patch_obj,
@@ -270,7 +273,9 @@ async def test_interruptible_no_fallback_stays_nomatch(
     client = _MarketClient({"interruptible": [], "on-demand": [_offer(9, 0.3)]})
     monkeypatch.setattr(order, "_client_for", lambda spec, ns: client)
     await order.on_create(
-        spec={"rental": {"type": "interruptible"}},  # fallback defaults to false
+        spec={  # fallback defaults to false
+            "price": {"maxPerHour": 0.5}, "rental": {"type": "interruptible"},
+        },
         patch=patch_obj,
         namespace="default",
         logger=logging.getLogger("test"),
@@ -293,6 +298,52 @@ async def test_bid_defaults_to_max_price(
         logger=logging.getLogger("test"),
     )
     assert patch_obj.status["effectiveBidPerHour"] == 0.4
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"rental": {"type": "interruptible"}},
+        {"rental": {"type": "interruptible", "fallbackToOnDemand": True}},
+        {"rental": {"type": "interruptible", "bidPricePerHour": 0}},
+        {"rentalType": "interruptible"},
+    ],
+)
+async def test_interruptible_order_without_a_price_offers_nothing(
+    monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch, spec: dict[str, Any]
+) -> None:
+    from vastai_operator.handlers import order
+
+    client = _MarketClient({"interruptible": [_offer(1)], "on-demand": [_offer(2)]})
+    monkeypatch.setattr(order, "_client_for", lambda spec, ns: client)
+    with pytest.raises(kopf.PermanentError, match=r"bidPricePerHour or price\.maxPerHour"):
+        await order.on_update(
+            spec=spec, patch=patch_obj, namespace="ns", logger=logging.getLogger("t")
+        )
+    assert client.calls == []
+    assert patch_obj.status["phase"] == "Failed"
+    assert "bidPricePerHour" in patch_obj.status["message"]
+    # What an earlier search published is withdrawn.
+    assert patch_obj.status["matchingOffers"] == []
+    assert patch_obj.status["cheapestOfferId"] is None
+
+
+@pytest.mark.parametrize("bid", [None, 0])
+@pytest.mark.parametrize("pinned", [None, 77])
+def test_an_interruptible_offer_without_a_bid_is_never_picked(
+    monkeypatch: pytest.MonkeyPatch, bid: float | None, pinned: int | None
+) -> None:
+    """A status written before the Order handler refused such a spec."""
+    from vastai_operator import resolver
+
+    k8s = FakeK8s()
+    k8s.add("vastorders", "spot", status={
+        "matchingOffers": [{"id": 77, "pricePerHour": 0.1}],
+        "rentalTypeInUse": "interruptible", "effectiveBidPerHour": bid,
+    })
+    monkeypatch.setattr(resolver, "_custom", lambda: k8s)
+    with pytest.raises(kopf.TemporaryError, match="no bid price"):
+        resolver.fetch_order_candidates("default", "spot", offer_id=pinned)
 
 
 # ---------- bid propagation: Order status -> OrderPick -> create_instance ----------
@@ -401,8 +452,6 @@ async def test_launcher_no_bid_for_on_demand(monkeypatch: pytest.MonkeyPatch) ->
 async def test_failed_search_is_reported_and_retried(
     monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
 ) -> None:
-    import kopf
-
     from vastai_operator.handlers import order
     from vastai_operator.vast_client import VastAPIError, VastClient
 
@@ -426,7 +475,10 @@ async def test_spec_change_searches_again(
         return []
 
     monkeypatch.setattr(VastClient, "search_offers", _none)
-    spec = {"rental": {"type": "interruptible", "fallbackToOnDemand": True}}
+    spec = {
+        "price": {"maxPerHour": 0.5},
+        "rental": {"type": "interruptible", "fallbackToOnDemand": True},
+    }
     await order.on_update(spec=spec, patch=patch_obj, namespace="ns",
                           logger=logging.getLogger("t"))
     assert patch_obj.status["phase"] == "NoMatch"

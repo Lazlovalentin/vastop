@@ -504,3 +504,15 @@ def test_broken_child_does_not_wait_for_broken_siblings(monkeypatch: pytest.Monk
     assert not instance._may_recreate(spec, down | {"workerHealthy": True}, patch, ref)
     assert "Recreate deferred" in patch.status["replacementWait"]
     surge.reset()
+
+
+async def test_unconfirmed_version_is_not_ready_although_rentals_are_kept(
+    cluster: Cluster,
+) -> None:
+    before = await cluster.start()
+    cluster.spec["instanceTemplate"]["recreateOnRefChange"] = False
+    _version(cluster, "0.0.9")
+    await cluster.tick()
+    assert cluster.status["phase"] == "Updating"
+    assert "TemplateNotFound" in cluster.status["message"]
+    assert cluster.ids() == before

@@ -274,6 +274,33 @@ async def test_promotes_unhealthy_replacement_if_old_already_expired(
     assert patch_obj.status["workerHealthy"] is None  # not yet proven healthy
 
 
+async def test_replacement_that_never_gets_healthy_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, patch_obj: _Patch
+) -> None:
+    """Seen live: the ports of the new host stayed closed and both rentals ran on."""
+    from vastai_operator.handlers import instance
+
+    async def closed(url: str, *, timeout_seconds: float) -> tuple[bool, str]:
+        return False, "probe failed: ConnectTimeout"
+
+    monkeypatch.setattr(instance, "probe", closed)
+    client = _Client({1111: _state(1111), 2222: _state(2222, ports={8080: 41000})})
+    launched = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1900)
+    status = _pending_status() | {
+        "rolloverOfferId": 77, "rolloverReason": "Expiry",
+        "rolloverLaunchTime": launched.isoformat(),
+    }
+    spec = {"rollover": {}, "healthCheck": {"port": 8080}}
+    await instance._finish_rollover(
+        spec, status, patch_obj, RolloverConfig.from_spec(spec), client, logger,
+    )
+    assert client.destroyed == [2222]
+    assert "instanceId" not in patch_obj.status, "the old rental keeps serving"
+    assert patch_obj.status["rolloverInstanceId"] is None
+    assert patch_obj.status["replacementFailedOffers"] == [77], "the next one goes elsewhere"
+    assert "not ready within 1800s" in patch_obj.status["message"]
+
+
 async def test_vanished_replacement_clears_state_for_retry(patch_obj: _Patch) -> None:
     from vastai_operator.handlers import instance
 

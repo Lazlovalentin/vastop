@@ -5,6 +5,26 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## Unreleased
+
+### Changed
+
+- An interruptible VastOrder without `rental.bidPricePerHour` and
+  `price.maxPerHour` is now `Failed` and publishes no offers. Before, the launch
+  sent no bid and Vast.ai rented the machine on-demand at full price.
+
+### Fixed
+
+- A replacement launched before the end of a rental is destroyed when it is not
+  ready within `updateStrategy.timeoutSeconds` (30 minutes by default), and the next
+  one takes another offer. Before, one on a host with closed ports was kept, and
+  paid for, until the old rental ended, and then served although it was broken.
+- `status.vastTemplateId` of a VastTemplate no longer keeps the id of the previous
+  template when Vast.ai returns none for the new one.
+- An offer in `status.matchingOffers` of a VastOrder leaves out what is not known,
+  such as `subdivision`. The API server dropped the null anyway, and the operator
+  logged a warning on every search.
+
 ## 0.9.0
 
 ### Added

@@ -228,7 +228,10 @@ spec:
                       type: integer
                       minimum: 60
                       default: 1800
-                      description: Abort the blue-green update if the new rental is not ready in time.
+                      description: |
+                        Destroy a new rental that is not ready in time and keep the old one.
+                        A blue-green update ends there; a pre-expiry rollover, which
+                        has this limit with any type, tries another offer.
                 apiKeySecretRef:
                   type: object
                   required: [name]

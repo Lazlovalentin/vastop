@@ -554,3 +554,38 @@ def test_a_public_role_needs_enrollment(monkeypatch: pytest.MonkeyPatch) -> None
 def test_controller_needs_settings(world: World) -> None:
     with pytest.raises(ValueError, match="VAST_CLOUDFLARE"):
         Tunnels(world.k8s, world.api, replace(CONFIG, cloudflare=None))
+
+
+# ---------- things that are already gone, or cannot be read ----------
+
+
+def test_tunnel_unknown_to_cloudflare_is_never_made_again(world: World) -> None:
+    world.launch()
+    world.tick()
+    world.cf.tunnels.clear()
+    assert world.tick()["phase"] == "Failed"
+    assert world.reason() == "TunnelDeleted"
+    assert not world.cf.live()
+
+
+def test_dns_record_removed_by_somebody_else_meanwhile(world: World) -> None:
+    world.launch()
+    world.tick()
+    world.cf.fail("DELETE", "dns_records", status=404)
+    world.delete()
+    assert not world.cf.live()
+
+
+def test_kubernetes_outage_is_not_a_vanished_object(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.launch()
+    world.tick()
+
+    def _down(**_: Any) -> Any:
+        raise ApiException(status=500)
+
+    monkeypatch.setattr(world.k8s, "get_namespaced_custom_object", _down)
+    with pytest.raises(ApiException):
+        world.delete()
+    assert len(world.cf.live()) == len(world.cf.records) == 1

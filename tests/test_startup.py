@@ -8,6 +8,7 @@ from typing import Any
 
 import kopf
 import pytest
+from kubernetes import client as k8s_client
 
 from vastai_operator import config, handlers, leadership, metrics
 
@@ -68,3 +69,24 @@ def test_lease_namespace_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert config._lease_namespace() == "vastop-system"
     monkeypatch.setenv("VAST_LEASE_NAMESPACE", "other")
     assert config._lease_namespace() == "other"
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["account_env", "operations", "resolver", "handlers.alert", "handlers.group",
+     "handlers.template"],
+)
+def test_kubernetes_access_uses_the_loaded_configuration(module: str) -> None:
+    """Every other test replaces ``_custom``; this one loads the module afresh."""
+    found = runpy.run_module(f"vastai_operator.{module}")
+    assert isinstance(found["_custom"](), k8s_client.CustomObjectsApi)
+
+
+@pytest.mark.parametrize(
+    ("module", "missing"),
+    [("cloudflare", "VAST_CLOUDFLARE"),
+     ("enrollment_service", "VAST_ENROLLMENT_TRUST_DOMAIN")],
+)
+def test_other_processes_name_the_missing_setting(module: str, missing: str) -> None:
+    with pytest.raises(SystemExit, match=missing):
+        runpy.run_module(f"vastai_operator.{module}", run_name="__main__")

@@ -292,3 +292,28 @@ async def test_event_inside_the_cooldown_is_deferred(monkeypatch: pytest.MonkeyP
     await watched.tick()
     assert watched.calls == 0
     assert watched.status["lastObservedPhase"] == "Running"
+
+
+async def test_poll_interval_of_the_alert_is_honoured(monkeypatch: pytest.MonkeyPatch) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7})
+    watched.spec["pollIntervalSeconds"] = 600
+    watched.status["lastObservedAt"] = dt.datetime.now(dt.UTC).isoformat()
+    before = dict(watched.status)
+    await watched.tick()
+    assert watched.status == before
+    watched.status["lastObservedAt"] = "2026-01-01T00:00:00+00:00"
+    watched.outcomes = [8]
+    await watched.tick()
+    assert watched.status["recreateCount"] == 1
+
+
+async def test_recreate_left_to_the_controller_is_not_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    watched = _Watched(monkeypatch, {"phase": "Stopped", "instanceId": 7})
+    watched.outcomes = [None]
+    await watched.tick()
+    assert watched.calls == 1
+    assert watched.status["pendingRecreate"] is None
+    assert "recreateCount" not in watched.status
+    assert "lastRecreateTime" not in watched.status
