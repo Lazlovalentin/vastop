@@ -330,7 +330,7 @@ class InstanceState:
     def from_api(cls, raw: dict[str, Any]) -> InstanceState:
         return cls(
             id=int(raw["id"]),
-            status=str(raw.get("actual_status") or raw.get("intended_status") or "unknown"),
+            status=_reported_status(raw),
             public_ip=raw.get("public_ipaddr") or None,
             ssh_port=int(raw["ssh_port"]) if raw.get("ssh_port") else None,
             dph_total=float(raw.get("dph_total", 0.0)),
@@ -345,6 +345,13 @@ class InstanceState:
             args=tuple(map(str, raw.get("image_args") or ())),
             env=_rental_env(raw.get("extra_env")),
         )
+
+
+def _reported_status(raw: dict[str, Any]) -> str:
+    """The host has not reported yet while actual_status is empty. That Vast.ai
+    intends to run the instance does not mean that it runs."""
+    intended = raw.get("intended_status")
+    return str(raw.get("actual_status") or (intended if intended != "running" else None) or "unknown")
 
 
 _START_ERROR_MARKERS = (

@@ -516,3 +516,14 @@ async def test_unconfirmed_version_is_not_ready_although_rentals_are_kept(
     assert cluster.status["phase"] == "Updating"
     assert "TemplateNotFound" in cluster.status["message"]
     assert cluster.ids() == before
+
+
+async def test_launch_timeout_reaches_the_children_without_replacing_anything(cluster: Cluster) -> None:
+    before = await cluster.start()
+    creates = cluster.world.creates()
+    cluster.spec["instanceTemplate"]["launchTimeoutSeconds"] = 900
+    await cluster.tick(4)
+    assert {c["spec"].get("launchTimeoutSeconds") for c in cluster.children.values()} == {900}
+    assert cluster.ids() == before
+    assert cluster.world.creates() == creates
+    assert cluster.world.destroys() == []

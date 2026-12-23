@@ -197,6 +197,10 @@ Use the labels your Prometheus selects, otherwise it ignores both objects. The
 alerts carry `alertname`, `severity`, `namespace` and `vastinstance`; route them
 in Alertmanager. What each alert means: [docs/runbooks](../../../docs/runbooks).
 
+`VastInstanceLaunchTimedOut` fires for a rental that is paid for but not Running
+within `spec.launchTimeoutSeconds` of the VastInstance (1800 when unset). With
+`restartPolicy: Always` the operator also moves it to another machine.
+
 The operator watches **all namespaces** (the entrypoint hard-codes kopf
 `clusterwide=True`), which is why the RBAC is a ClusterRole with `get` on
 Secrets cluster-wide.

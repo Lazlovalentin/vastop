@@ -28,6 +28,10 @@ GONE = {"phase": "Failed", "message": "Instance 7 not found on Vast.ai", "instan
             {"phase": "Running", "instanceId": 7, "operationBlocked": "surplus rentals [8]"},
             {"OperationBlocked"},
         ),
+        ({"phase": "Creating", "instanceId": 7, "launchTimedOut": True}, {"LaunchTimedOut"}),
+        ({"phase": "Creating", "observedInstanceId": 9, "launchTimedOut": True}, {"LaunchTimedOut"}),
+        ({"phase": "Creating", "instanceId": 7}, set()),
+        ({"phase": "Failed", "instanceId": 7, "launchTimedOut": True}, {"InstanceFailed"}),
         ({**GONE, "operationBlocked": "x"}, {"OperationBlocked", "InstanceTerminated"}),
     ],
 )

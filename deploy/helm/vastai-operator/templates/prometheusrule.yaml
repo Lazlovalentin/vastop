@@ -12,6 +12,7 @@
   (list "InstanceFailed" "VastInstanceFailed" "critical" "failed" "The rental exists but its container cannot run.")
   (list "InstanceStopped" "VastInstanceStopped" "warning" "is stopped" "The rental is paused, for example an outbid interruptible instance.")
   (list "WorkerUnhealthy" "VastWorkerUnhealthy" "critical" "worker is unhealthy" "The rental runs but the worker health check keeps failing.")
+  (list "LaunchTimedOut" "VastInstanceLaunchTimedOut" "warning" "does not start" "The rental is paid for but did not reach Running within launchTimeoutSeconds.")
   (list "OperationBlocked" "VastOperationBlocked" "critical" "needs a person: launches are blocked" "Vast.ai has rentals for this VastInstance that the operator did not record. It launches nothing until they are removed.")
 }}
 apiVersion: monitoring.coreos.com/v1

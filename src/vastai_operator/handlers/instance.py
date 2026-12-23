@@ -9,7 +9,7 @@ from typing import Any
 
 import kopf
 
-from .. import enrollment, operations, releases, surge
+from .. import enrollment, launch_timeout, operations, releases, surge
 from ..cloudflare import routes
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
@@ -177,16 +177,19 @@ async def _launch_and_patch(
     logger: logging.Logger,
     *,
     avoid_offers: set[int] | frozenset[int] = frozenset(),
+    where: dict[str, set[Any]] | None = None,
     template: TemplateSpec | None = None,
 ) -> LaunchResult:
     patch.status["phase"] = "Resolving"
-    # In a group, stay off the offers and hosts the sibling replicas hold.
-    sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
+    if where is None:
+        # In a group, stay off the offers and hosts the sibling replicas hold.
+        sibling_offers, sibling_hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
+        where = {"exclude_offers": sibling_offers, "avoid_offers": set(avoid_offers),
+                 "exclude_hosts": sibling_hosts}
     try:
         result = await launch_instance(
             spec, ref.namespace, journal=Journal(ref, operations.SERVING, status),
-            exclude_offers=sibling_offers, avoid_offers=avoid_offers,
-            exclude_hosts=sibling_hosts, template=template,
+            template=template, **where,
         )
     except LaunchError as exc:
         raise kopf.TemporaryError(str(exc), delay=60) from exc
@@ -616,10 +619,13 @@ async def _sync(
     # rather than destroying the rental it is about to take over from.
     if restart.enabled and not in_flight and not replacement_started:
         reason = _restart_reason(restart, phase, status)
+        timed_out = bool(patch.status.get("launchTimedOut"))
+        if reason is None and timed_out:
+            reason = f"not running within {launch_timeout.timeout_seconds(spec)}s"
         if reason is not None:
             await _restart(
                 spec, status, patch, restart, ref, logger,
-                reason=reason, client=client, destroy_id=int(instance_id),
+                reason=reason, client=client, destroy_id=int(instance_id), elsewhere=timed_out,
             )
             return
 
@@ -661,6 +667,7 @@ async def _observe(
     external = spec.get("externalInstanceId")
     if external and status.get("observedInstanceId") != external:
         patch.status["observedInstanceId"] = external
+        status = {**status, "phase": None}  # that was the phase of another rental
     instance_id = external or status.get("instanceId")
     if not instance_id:
         patch.status["message"] = "ObserveOnly: no rental to observe"
@@ -875,6 +882,11 @@ def _mirror_state(
         if start_failure
         else f"Vast status: {state.status}"
     )
+    since = patch.status.get("phaseTransitionTime") or status["phaseTransitionTime"]
+    patch.status.update(launch_timeout.verdict(spec, status, state.id, phase, since))
+    if patch.status["launchTimedOut"]:
+        limit = launch_timeout.timeout_seconds(spec)
+        patch.status["message"] = f"Not running within {limit}s; Vast status: {state.status}"
     patch.status["rentalEndTime"] = (
         dt.datetime.fromtimestamp(state.end_date, tz=dt.UTC).isoformat()
         if state.end_date
@@ -962,13 +974,24 @@ async def _restart(
     reason: str,
     client: VastClient | None = None,
     destroy_id: int | None = None,
+    elsewhere: bool = False,
 ) -> None:
-    """Replace the rental: destroy the old one if it still exists, launch anew."""
+    """Replace the rental: destroy the old one if it still exists, launch anew.
+
+    With ``elsewhere`` only when another machine is on offer."""
     since_launch = seconds_since(status.get("lastLaunchTime"))
     if since_launch is not None and since_launch < restart.min_interval_seconds:
         wait = int(restart.min_interval_seconds - since_launch)
         patch.status["message"] = f"Restart pending ({reason}); backing off {wait}s"
         return
+
+    where = None
+    if elsewhere:
+        try:
+            where = launch_timeout.elsewhere(spec, status, ref)
+        except kopf.TemporaryError as exc:
+            patch.status["message"] = f"Restart pending ({reason}); keeping the rental: {exc}"
+            return
 
     logger.warning("Restarting VastInstance: %s", reason)
     template = None
@@ -989,7 +1012,8 @@ async def _restart(
     patch.status["lastRestartReason"] = reason
     # The machine that just failed us is not a good place for the next rental.
     await _launch_and_patch(
-        spec, status, patch, ref, logger, avoid_offers=_rented_offers(status), template=template
+        spec, status, patch, ref, logger,
+        avoid_offers=_rented_offers(status), where=where, template=template,
     )
 
 
@@ -1352,6 +1376,7 @@ def _promote_replacement(
     patch.status["workerHealthy"] = True if healthy else None
     patch.status["healthFailureCount"] = 0
     patch.status["healthExternalPort"] = external
+    patch.status["launchTimedOut"] = None
     if reason == REASON_BLUE_GREEN:
         patch.status["message"] = f"Blue-green update complete: now serving instance {state.id}"
         patch.status["blueGreenFailedTemplate"] = None

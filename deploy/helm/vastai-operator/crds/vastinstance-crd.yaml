@@ -160,8 +160,9 @@ spec:
                   description: |
                     Self-healing. Never only mirrors Vast.ai state. Always makes the
                     controller relaunch the instance when the rental is gone, when
-                    the health check settles on unhealthy, or when Vast.ai reports it
-                    stopped/failed for longer than restartGraceSeconds. With Always a
+                    the health check settles on unhealthy, when Vast.ai reports it
+                    stopped/failed for longer than restartGraceSeconds, or when it is
+                    not Running within launchTimeoutSeconds. With Always a
                     VastAlert on this instance only notifies; it does not recreate.
                 restartGraceSeconds:
                   type: integer
@@ -173,6 +174,16 @@ spec:
                   minimum: 0
                   default: 300
                   description: Minimum time between two launches of this instance.
+                launchTimeoutSeconds:
+                  type: integer
+                  minimum: 60
+                  description: |
+                    How long a rental may take to reach Running, counted from its
+                    launch; 1800 when unset. After that it has the problem
+                    LaunchTimedOut. restartPolicy Always, or a VastAlert with
+                    that event, then replaces it when another machine is on offer.
+                    A rental that was Running and loads again gets the whole
+                    limit once more. A change of this field replaces nothing.
                 recreateOnRefChange:
                   type: boolean
                   default: true
@@ -455,6 +466,13 @@ spec:
                 lastLaunchTime:
                   type: string
                   format: date-time
+                launchTimedOut:
+                  type: boolean
+                  nullable: true
+                  description: Set while the rental is not Running within spec.launchTimeoutSeconds.
+                lastRunningInstanceId:
+                  type: integer
+                  description: The last rental that was seen Running.
                 lastEvents:
                   type: object
                   description: When each alertable event last happened.

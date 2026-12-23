@@ -21,10 +21,16 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import operations, releases
+from .. import launch_timeout, operations, releases
 from ..config import CONFIG
 from ..launcher import LaunchError, launch_instance, was_launched
-from ..problems import OPERATION_BLOCKED, RENTAL_EXPIRED, current_problems, lost_rental
+from ..problems import (
+    LAUNCH_TIMED_OUT,
+    OPERATION_BLOCKED,
+    RENTAL_EXPIRED,
+    current_problems,
+    lost_rental,
+)
 from ..resolver import resolve_api_key
 from ..timeutils import seconds_since
 from ..vast_client import VastAPIError, VastClient
@@ -116,6 +122,12 @@ def _classify_event(
     if last_id and not cur_id and "InstanceTerminated" in enabled:
         return "InstanceTerminated"
 
+    if (
+        LAUNCH_TIMED_OUT in enabled & current_problems(status)
+        and not prev.get("lastObservedLaunchTimedOut")
+    ):
+        return LAUNCH_TIMED_OUT
+
     worker_event = _classify_worker_health(status, prev, enabled)
     if worker_event:
         return worker_event
@@ -165,6 +177,14 @@ async def _do_recreate(
         return await _recreate(ref, live["spec"], live["status"], logger)
 
 
+async def _is_running(client: VastClient, instance_id: int) -> bool:
+    try:
+        state = await client.get_instance(instance_id)
+    except VastAPIError as exc:
+        raise kopf.TemporaryError(f"Cannot read the rental: {exc}", delay=60) from exc
+    return state is not None and state.status.lower() == "running"
+
+
 async def _recreate(
     ref: operations.Ref,
     instance_spec: dict[str, Any],
@@ -195,10 +215,17 @@ async def _recreate(
     # the container is up). Destroy it first so we don't pay for two.
     old_id = instance_status.get("instanceId")
     template = None
+    where: dict[str, set[Any]] = {}
     if old_id:
         client = VastClient(
             api_key=resolve_api_key(instance_spec, namespace), owner_uid=ref.uid
         )
+        if LAUNCH_TIMED_OUT in current_problems(instance_status):
+            # The status may be from before a downtime of the operator.
+            if await _is_running(client, int(old_id)):
+                logger.info("VastInstance %s runs by now; not recreating", instance_name)
+                return None
+            where = launch_timeout.elsewhere(instance_spec, instance_status, ref)
         template = await releases.prepare(
             client, instance_spec, operations.Journal(ref, operations.SERVING, instance_status)
         )
@@ -213,7 +240,7 @@ async def _recreate(
         result = await launch_instance(
             instance_spec, namespace,
             journal=operations.Journal(ref, operations.SERVING, instance_status),
-            template=template,
+            template=template, **where,
         )
     except LaunchError as exc:
         raise kopf.TemporaryError(f"Recreate failed: {exc}", delay=60) from exc
@@ -294,6 +321,9 @@ async def watch(
     patch.status["lastObservedPhase"] = instance_status.get("phase")
     patch.status["lastObservedInstanceId"] = instance_status.get("instanceId")
     patch.status["lastObservedWorkerHealthy"] = instance_status.get("workerHealthy")
+    patch.status["lastObservedLaunchTimedOut"] = (
+        LAUNCH_TIMED_OUT in current_problems(instance_status)
+    )
     patch.status["lastObservedOperationBlocked"] = bool(instance_status.get("operationBlocked"))
 
     if event is None:

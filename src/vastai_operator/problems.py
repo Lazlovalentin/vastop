@@ -16,6 +16,7 @@ RENTAL_EXPIRED = "RentalExpired"
 INSTANCE_FAILED = "InstanceFailed"
 INSTANCE_STOPPED = "InstanceStopped"
 WORKER_UNHEALTHY = "WorkerUnhealthy"
+LAUNCH_TIMED_OUT = "LaunchTimedOut"
 OPERATION_BLOCKED = "OperationBlocked"
 
 PROBLEMS = (
@@ -24,6 +25,7 @@ PROBLEMS = (
     INSTANCE_FAILED,
     INSTANCE_STOPPED,
     WORKER_UNHEALTHY,
+    LAUNCH_TIMED_OUT,
     OPERATION_BLOCKED,
 )
 
@@ -71,8 +73,9 @@ def _rental_problem(status: dict[str, Any]) -> str | None:
     if not status.get("instanceId"):
         # The old rental is gone and its replacement could not be launched yet.
         # An observed rental (ObserveOnly) never has an instanceId.
-        pending = was_launched(status) and not status.get("observedInstanceId")
-        return INSTANCE_TERMINATED if pending else None
-    if status.get("workerHealthy") is False:
+        if was_launched(status) and not status.get("observedInstanceId"):
+            return INSTANCE_TERMINATED
+    elif status.get("workerHealthy") is False:
         return WORKER_UNHEALTHY
-    return None
+    late = phase == "Creating" and status.get("launchTimedOut")
+    return LAUNCH_TIMED_OUT if late else None

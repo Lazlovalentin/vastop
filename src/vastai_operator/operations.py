@@ -195,6 +195,7 @@ def serving_status(rental: dict[str, Any], instance_id: int, launched_at: str) -
         "workerHealthy": None,
         "healthFailureCount": 0,
         "healthExternalPort": None,
+        "launchTimedOut": None,
         "operation": None,
     }
 

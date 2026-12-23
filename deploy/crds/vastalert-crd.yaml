@@ -39,7 +39,8 @@ spec:
                   type: array
                   description: |
                     Which events trigger the recreate. WorkerUnhealthy requires
-                    spec.healthCheck on the watched VastInstance. WorkerHealthy
+                    spec.healthCheck on the watched VastInstance. LaunchTimedOut
+                    recreates only when another machine is on offer. WorkerHealthy
                     and OperationBlocked are recorded in the status but never
                     recreate. Notifications do not depend on this list: they
                     come from Prometheus for every VastInstance.
@@ -51,6 +52,7 @@ spec:
                       - InstanceFailed
                       - InstanceStopped
                       - WorkerUnhealthy
+                      - LaunchTimedOut
                       - WorkerHealthy
                       - OperationBlocked
                   default: [InstanceTerminated, RentalExpired]
@@ -103,6 +105,8 @@ spec:
                 lastObservedWorkerHealthy:
                   type: boolean
                   nullable: true
+                lastObservedLaunchTimedOut:
+                  type: boolean
                 message:
                   type: string
       subresources:

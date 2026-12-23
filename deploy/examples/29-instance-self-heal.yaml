@@ -1,6 +1,7 @@
 # Self-healing instance: the VastInstance controller itself replaces the rental
-# when it is reclaimed, when the worker health check settles on unhealthy, or
-# when Vast.ai reports it stopped/failed for longer than restartGraceSeconds.
+# when it is reclaimed, when the worker health check settles on unhealthy, when
+# Vast.ai reports it stopped/failed for longer than restartGraceSeconds, or when
+# it does not reach Running within launchTimeoutSeconds.
 # No VastAlert is needed for recovery; add one only for notifications (with
 # restartPolicy: Always an alert never recreates, so the two cannot both rent).
 apiVersion: vast.ai/v1alpha1
@@ -15,6 +16,8 @@ spec:
   restartPolicy: Always
   # A stopped/failed rental gets this long to come back before it is replaced.
   restartGraceSeconds: 300
+  # A rental that is still loading after this time moves to another machine.
+  launchTimeoutSeconds: 1800
   # Floor between two launches: a template that never comes up must not burn
   # through offers in a loop. Keep it above the worker's normal start-up time.
   minRestartIntervalSeconds: 600
