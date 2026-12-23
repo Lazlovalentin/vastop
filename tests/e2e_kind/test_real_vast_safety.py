@@ -43,9 +43,11 @@ def test_real_spend_limit(cluster: Cluster, real: dict[str, Any]) -> None:  # no
     base = _account_cost(sdk)
     # A limit gives way by 2 %: even with that no machine fits.
     _install(cluster, max(base / 1.02, 0.001))
+    order = _order("safe-o")
+    # Without it Vast.ai rents a machine with less disk and gives what there is.
+    order["spec"]["diskGB"] = DISK_GB
     cluster.apply(
-        template_cr("safe-t", image="ubuntu:22.04", runtype="ssh", diskGB=DISK_GB),
-        _order("safe-o"),
+        template_cr("safe-t", image="ubuntu:22.04", runtype="ssh", diskGB=DISK_GB), order
     )
     _ready(cluster, "safe-t", "safe-o")
     cluster.apply(instance_cr("safe-i", "safe-t", "safe-o"))
@@ -72,22 +74,24 @@ def test_real_spend_limit(cluster: Cluster, real: dict[str, Any]) -> None:  # no
     )
     checked = offer["pricePerHour"] + offer["storageCostPerGBMonth"] * (DISK_GB - 5) / 720
     print(f"search {offer['pricePerHour']:.4f}, checked {checked:.4f}, billed {row['dph_total']:.4f}")
+    assert row["disk_space"] == DISK_GB
     assert abs(checked - row["dph_total"]) <= 0.02 * row["dph_total"]
     wait_until(
         lambda: "spendLimit" not in cluster.status("vastinstances", "safe-i"),
         timeout=60, what="the refusal is gone",
     )
 
-    def scrape() -> str | None:
-        with cluster.port_forward("deploy/vastop-vastai-operator", 8080, SYSTEM_NS) as url:
+    with cluster.port_forward("deploy/vastop-vastai-operator", 8080, SYSTEM_NS) as url:
+
+        def scrape() -> str | None:
             try:
                 text = httpx.get(f"{url}/metrics", timeout=10).text
-            except httpx.HTTPError:
+            except httpx.HTTPError:  # the port-forward is not up yet
                 return None
-        cost = _metric(text, "vastop_instance_cost_dollars_per_hour")
-        return text if cost and _metric(text, "vastop_account_credit_dollars") else None
+            cost = _metric(text, "vastop_instance_cost_dollars_per_hour")
+            return text if cost and _metric(text, "vastop_account_credit_dollars") else None
 
-    text = wait_until(scrape, timeout=180, interval=5, what="cost and credit metrics")
+        text = wait_until(scrape, timeout=180, interval=3, what="cost and credit metrics")
     cost = _metric(text, "vastop_instance_cost_dollars_per_hour")
     assert cost is not None and abs(cost - row["dph_total"]) <= 0.02 * row["dph_total"]
 
