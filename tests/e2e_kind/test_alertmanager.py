@@ -29,6 +29,7 @@ from .harness import (
     template_cr,
     wait_until,
 )
+from .test_o03_placement import _group_cr
 
 HERE = Path(__file__).parent
 MONITORING_NS = "monitoring"
@@ -128,6 +129,17 @@ def _wait(alerts: Alerts, name: str, status: str, instance: str | None = None) -
         return None
 
     return wait_until(match, timeout=150, what=f"{name} {status}")
+
+
+def _wait_any(alerts: Alerts, name: str, status: str) -> dict[str, Any]:
+    """For a VastInstance whose name the test does not know."""
+    return wait_until(
+        lambda: next(
+            (a for a in alerts() if (a["labels"]["alertname"], a["status"]) == (name, status)),
+            None,
+        ),
+        timeout=150, what=f"{name} {status}",
+    )
 
 
 def _rent(cluster: Cluster, name: str, **spec: Any) -> int:
@@ -252,6 +264,21 @@ def test_low_credit_fires_and_resolves(
     finally:
         fake.set_account(credit=1000.0)
     _wait(alerts, "VastCreditCritical", "resolved")
+
+
+def test_spend_limit_fires_and_resolves(
+    cluster: Cluster, fake: FakeAdmin, alerts: Alerts
+) -> None:
+    """The limit of the group; the one of the account uses the same path."""
+    cluster.apply(template_cr("tmpl"), order_cr("order"))
+    cluster.apply(_group_cr("pool", "order", "tmpl", 2, maxHourlyCostUSD=0.5))
+    alert = _wait_any(alerts, "VastSpendLimitReached", "firing")
+    child = alert["labels"]["vastinstance"]
+    assert child.startswith("pool-")
+    assert len(fake.instances()) == 1
+    cluster.patch_spec("vastinstancegroups", "pool", {"maxHourlyCostUSD": 5})
+    _wait(alerts, "VastSpendLimitReached", "resolved", child)
+    assert len(fake.instances()) == 2
 
 
 def test_operator_down_fires_and_resolves(cluster: Cluster, alerts: Alerts) -> None:
