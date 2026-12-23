@@ -11,9 +11,11 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import requests
 
 from tests.test_prometheus_rules import _rules
 from tests.test_rollover import _Client, _pending_status, _state
@@ -218,6 +220,42 @@ async def test_an_unexpected_listing_does_not_end_the_polling(
     await account.poll(VastClient("k"))
     assert account.current() is None
     assert "ValueError" in caplog.text and "private text" not in caplog.text
+
+
+@pytest.mark.parametrize("operation", ["show_user", "show_instances"])
+async def test_a_failed_read_leaks_nothing(
+    fake: Any, operation: str, scrape: Any, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    caplog: pytest.LogCaptureFixture, capfd: pytest.CaptureFixture[str],
+    kube_events: list[dict[str, Any]],
+) -> None:
+    """Neither the reply nor the URL of a failed request leaves poll()."""
+    response = requests.Response()
+    response.status_code = 403
+    response.url = "https://api.example.com/x/?api_key=own-key"
+    response._content = b'{"email": "owner@example.com", "fullname": "Jane Roe"}'
+
+    def refused(**_: Any) -> None:
+        raise requests.HTTPError(
+            f"403 for url: {response.url} own-key {response.text}", response=response)
+
+    client = VastClient("own-key")
+    monkeypatch.setattr(client, "_sdk", SimpleNamespace(
+        show_user=lambda: {"credit": 5}, show_instances=lambda: []))
+    setattr(client._sdk, operation, refused)
+    monkeypatch.setattr(account, "polling", lambda: True)
+    caplog.set_level("DEBUG")
+    await account.poll(client)
+
+    (record,) = [r for r in caplog.records if r.name == account.logger.name]
+    assert record.getMessage() == (
+        f"Cannot read the Vast.ai account: {operation} failed with HTTPError, HTTP status 403")
+    assert record.exc_info is None
+    found = scrape()
+    assert found == {"vastop_account_last_success_timestamp_seconds": 0.0}
+    assert kube_events == []
+    everything = caplog.text + "".join(capfd.readouterr()) + str(found) + repr(record.args)
+    for private in ("own-key", "owner@example.com", "Jane Roe", "api.example.com"):
+        assert private not in everything
 
 
 @pytest.mark.parametrize(

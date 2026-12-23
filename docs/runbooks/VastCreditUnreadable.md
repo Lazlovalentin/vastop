@@ -8,6 +8,9 @@ about an hour. Rentals are not affected by that alone, but `VastCreditLow` and
 kubectl -n <namespace> logs -l app.kubernetes.io/name=vastai-operator --tail=-1 | grep 'Cannot read the Vast.ai account'
 ```
 
+The line names the request, the kind of error and the HTTP status, nothing else:
+the full answer could hold personal data.
+
 ## What to do
 
 - `HTTPError`: the API key was probably revoked, or it is restricted and may not

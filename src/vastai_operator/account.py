@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from .config import CONFIG
 from .spend import hourly_cost
-from .vast_client import Account, VastAPIError, VastClient
+from .vast_client import Account, VastClient
 
 logger = logging.getLogger(__name__)
 
@@ -56,15 +56,23 @@ def current() -> Reading | None:
 
 
 async def poll(client: VastClient) -> None:
-    """Take one reading. Never raises: a failure shows in ``last_success``."""
+    """Take one reading. Never raises: a failure shows in ``last_success``.
+
+    The text of an error and its traceback are not logged: they can hold the
+    answer (personal data) or the URL with the API key.
+    """
+    operation = "show_user"
     try:
         account = await client.show_account()
+        operation = "show_instances"
         rentals = await client.list_instances(max_age=CONFIG.sync_interval_seconds)
         _state.reading = Reading(account, hourly_cost(rentals), time.time())
-    except VastAPIError as exc:
-        logger.warning("Cannot read the Vast.ai account: %s", exc)
-    except Exception as exc:  # an unexpected answer; its text could hold personal data
-        logger.warning("Cannot read the Vast.ai account: %s", type(exc).__name__)
+    except Exception as exc:
+        cause = exc.__cause__ or exc.__context__ or exc
+        logger.warning(
+            "Cannot read the Vast.ai account: %s failed with %s, HTTP status %s",
+            operation, type(cause).__name__, getattr(exc, "status_code", None),
+        )
 
 
 async def _poll_forever(client: VastClient) -> None:
