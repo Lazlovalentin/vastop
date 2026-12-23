@@ -25,6 +25,7 @@ from . import enrollment, leadership
 from .config import CONFIG
 from .labels import owner_uid
 from .leadership import NotLeaderError, NotSentError
+from .spend import rental_cost
 
 logger = logging.getLogger(__name__)
 
@@ -333,7 +334,7 @@ class InstanceState:
             status=str(raw.get("actual_status") or raw.get("intended_status") or "unknown"),
             public_ip=raw.get("public_ipaddr") or None,
             ssh_port=int(raw["ssh_port"]) if raw.get("ssh_port") else None,
-            dph_total=float(raw.get("dph_total", 0.0)),
+            dph_total=rental_cost(raw),
             ports=cls._parse_ports(raw.get("ports")),
             end_date=float(raw["end_date"]) if raw.get("end_date") else None,
             container_error=_container_error(raw),
@@ -344,6 +345,23 @@ class InstanceState:
             onstart=raw.get("onstart") or None,
             args=tuple(map(str, raw.get("image_args") or ())),
             env=_rental_env(raw.get("extra_env")),
+        )
+
+
+@dataclass(frozen=True)
+class Account:
+    # Prepaid dollars left. ``balance`` of the same answer is something else and
+    # stays 0 on a prepaid account.
+    credit: float
+    # Vast.ai charges the saved card when the credit falls below this; 0 = never.
+    autobilling_threshold: float
+
+    @classmethod
+    def from_api(cls, raw: dict[str, Any]) -> Account:
+        charges = raw.get("has_billing") and not raw.get("billing_failed")
+        return cls(
+            credit=float(raw["credit"]),
+            autobilling_threshold=float(raw.get("autobill_threshold") or 0) if charges else 0.0,
         )
 
 
@@ -712,6 +730,12 @@ class VastClient:
                 return found
             args["after_token"] = answer["next_token"]
         raise VastAPIError("Vast.ai returned an incomplete template search")
+
+    async def show_account(self) -> Account:
+        try:
+            return Account.from_api(await self._run(self._sdk.show_user))
+        except Exception as exc:
+            raise _read_error("show_user", exc) from None  # the answer holds personal data
 
     async def list_instances(self, max_age: float = 0.0) -> list[dict[str, Any]]:
         """Every rental on the account, raw rows (label, template hash, status).

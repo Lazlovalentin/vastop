@@ -33,6 +33,7 @@ config:
   healthProbeIntervalSeconds: 24  # VAST_HEALTH_PROBE_INTERVAL (24s = 5 probes / 2 min)
   searchTimeoutSeconds: ""      # VAST_SEARCH_TIMEOUT (empty = operator default)
   orderRefreshSeconds: ""       # VAST_ORDER_REFRESH (empty = operator default)
+  accountPollIntervalSeconds: "" # VAST_ACCOUNT_POLL_INTERVAL, for credit and spend (empty = 300)
   # preserve: templates on Vast.ai belong to CI; the operator never creates or
   # deletes one. manage: a VastTemplate creates, replaces and deletes them.
   templateMode: preserve        # VAST_TEMPLATE_MODE
@@ -98,6 +99,15 @@ metrics:
     operatorDownFor: 5m
     # Workers renew after two thirds of 24 hours, so 8 hours are left then.
     certificateExpiresWithinSeconds: 14400
+    # Hours the prepaid Vast.ai credit lasts at the current spend. Vast.ai stops
+    # every rental when it is used up. With autobilling these alerts wait until
+    # the credit is below the threshold at which Vast.ai charges the card.
+    # Only the account of vastApiKey is watched.
+    creditWarningHours: 48
+    creditCriticalHours: 12
+    creditLowFor: 30m           # time for autobilling to charge the card
+    # The credit could not be read for this long (plus 15 minutes).
+    creditUnreadSeconds: 2700
     # With cloudflare.enabled: how long a route may take to appear or to go away.
     tunnelPendingSeconds: 600
     tunnelCleanupSeconds: 1800

@@ -52,6 +52,7 @@ class Faults:
     template_search_status: list[int] = field(default_factory=list)
     template_search_delay_seconds: float = 0.0
     template_page_size: int = 0
+    account_status: list[int] = field(default_factory=list)
     secrets_status: list[int] = field(default_factory=list)
     template_search_ignores_filters: bool = False
     retry_after: str | None = None  # header of every injected 429
@@ -94,6 +95,10 @@ class FakeVast:
         self.instances: dict[int, dict[str, Any]] = {}
         self.templates: dict[int, dict[str, Any]] = {}
         self.secrets: dict[str, str] = {}
+        self.account: dict[str, Any] = {
+            "id": 1, "email": "owner@example.com", "balance": 0, "credit": 1000.0,
+            "has_billing": False, "billing_failed": False, "autobill_threshold": None,
+        }
         self.workers: dict[int, Worker] = {}
         self.calls: list[dict[str, Any]] = []
         self.faults = Faults()
@@ -183,6 +188,7 @@ class FakeVast:
                 "public_ipaddr": self.public_ip,
                 "ssh_port": 22000 + (iid % 1000),
                 "dph_total": float(body.get("price") or offer["dph_total"]),
+                "storage_total_cost": 0.01,  # part of dph_total
                 "is_bid": body.get("price") is not None,
                 "min_bid": offer["min_bid"],
                 "start_date": time.time(),
@@ -556,6 +562,12 @@ def dispatch(
             code = fake.delete_template(body)
             return code, {"success": code == 200}
 
+    if method == "GET" and path == "/api/v0/users/current/":
+        with fake.lock:
+            if fake.faults.account_status:
+                return fake.faults.account_status.pop(0), {"msg": fake.account["email"]}
+            return 200, fake.account | {"api_key": "secret"}
+
     if path == "/api/v0/secrets/":
         return _secrets(fake, method, body)
 
@@ -604,6 +616,10 @@ def _admin(fake: FakeVast, method: str, path: str, body: Any) -> tuple[int, Any]
         return (200 if ok else 404), {"ok": ok}
     if path.startswith("/_admin/instances/") and method == "DELETE":
         return fake.destroy(int(_seg(path, 2))), {"ok": True}
+    if path == "/_admin/account/" and method == "POST":
+        with fake.lock:
+            fake.account.update(body)
+        return 200, {"ok": True}
     if path == "/_admin/faults/" and method == "POST":
         with fake.lock:
             for key, value in body.items():

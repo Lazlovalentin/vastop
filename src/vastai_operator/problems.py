@@ -52,6 +52,12 @@ def lost_rental(status: dict[str, Any]) -> str:
     return RENTAL_EXPIRED if seen >= end - EXPIRY_TOLERANCE else INSTANCE_TERMINATED
 
 
+def rental_gone(status: dict[str, Any]) -> bool:
+    """Vast.ai no longer lists the rental, although its id is still in status."""
+    message = str(status.get("message") or "").lower()
+    return status.get("phase") == "Failed" and "not found on vast.ai" in message
+
+
 def current_problems(status: dict[str, Any]) -> set[str]:
     """The rental has at most one problem; a blocked operation comes on top."""
     problems = {OPERATION_BLOCKED} if status.get("operationBlocked") else set()
@@ -64,8 +70,7 @@ def current_problems(status: dict[str, Any]) -> set[str]:
 def _rental_problem(status: dict[str, Any]) -> str | None:
     phase = status.get("phase")
     if phase == "Failed":
-        gone = "not found on vast.ai" in str(status.get("message") or "").lower()
-        return lost_rental(status) if gone else INSTANCE_FAILED
+        return lost_rental(status) if rental_gone(status) else INSTANCE_FAILED
     if phase == "Stopped":
         return INSTANCE_STOPPED
     if not status.get("instanceId"):

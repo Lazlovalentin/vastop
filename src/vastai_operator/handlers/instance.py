@@ -1249,6 +1249,7 @@ async def _finish_rollover(
         logger.warning("Rollover replacement %s disappeared; will relaunch", new_id)
         _clear_rollover(patch)
         return
+    patch.status["rolloverCostPerHour"] = new_state.dph_total
     failure = _start_failure(new_state, status.get("rolloverTemplateBinding"))
     if failure:
         await _drop_failed_replacement(status, patch, client, new_id, reason, failure, logger)
@@ -1349,6 +1350,7 @@ def _promote_replacement(
     patch.status["phase"] = _phase_from_status(state.status)
     patch.status["publicIp"] = state.public_ip
     patch.status["sshPort"] = state.ssh_port
+    patch.status["actualCostPerHour"] = state.dph_total
     patch.status["workerHealthy"] = True if healthy else None
     patch.status["healthFailureCount"] = 0
     patch.status["healthExternalPort"] = external
@@ -1394,6 +1396,7 @@ def _clear_rollover(patch: kopf.Patch) -> None:
     patch.status["rolloverHostId"] = None
     patch.status["rolloverMachineId"] = None
     patch.status["rolloverLaunchTime"] = None
+    patch.status["rolloverCostPerHour"] = None
     patch.status["rolloverResolvedTemplate"] = None
     patch.status["rolloverResolvedTemplateHash"] = None
     patch.status["rolloverTemplateBinding"] = None

@@ -55,6 +55,7 @@ kubectl apply -f deploy/crds/
 | `config.healthProbeIntervalSeconds` | `24` | `VAST_HEALTH_PROBE_INTERVAL` (5 probes / 2 min). |
 | `config.searchTimeoutSeconds` | `""` | `VAST_SEARCH_TIMEOUT` (empty = operator default). |
 | `config.orderRefreshSeconds` | `""` | `VAST_ORDER_REFRESH` (empty = operator default). |
+| `config.accountPollIntervalSeconds` | `""` | `VAST_ACCOUNT_POLL_INTERVAL` (empty = 300). |
 | `vastApiKey.create` / `.value` | `false` / `""` | Chart-rendered Secret. |
 | `vastApiKey.existingSecret` | `""` | Reference a pre-existing Secret. |
 | `serviceAccount.create` | `true` | |
@@ -62,6 +63,7 @@ kubectl apply -f deploy/crds/
 | `metrics.podMonitor.enabled` / `.labels` | `false` / `{}` | Scrape the operator; needs Prometheus Operator. |
 | `metrics.prometheusRule.enabled` / `.labels` | `false` / `{}` | Alert rules for Alertmanager. |
 | `metrics.prometheusRule.severity` | `{}` | Severity per alert name. |
+| `metrics.prometheusRule.creditWarningHours` / `.creditCriticalHours` | `48` / `12` | Alert when the credit lasts fewer hours. |
 | `enrollment.enabled` | `false` | Client certificates for workers, see below. |
 | `cloudflare.enabled` | `false` | A public name for every rental, see below. |
 | `createNamespace` | `false` | Prefer `--create-namespace`. |
@@ -196,6 +198,22 @@ metrics:
 Use the labels your Prometheus selects, otherwise it ignores both objects. The
 alerts carry `alertname`, `severity`, `namespace` and `vastinstance`; route them
 in Alertmanager. What each alert means: [docs/runbooks](../../../docs/runbooks).
+
+### Cost and credit
+
+| Metric | Meaning |
+|--------|---------|
+| `vastop_instance_cost_dollars_per_hour` | Price of a rental, GPU and storage. `rental="current"` or, while a blue-green or rollover replacement is in flight, also `rental="replacement"`. Sum both for what the VastInstance costs. |
+| `vastop_account_credit_dollars` | Prepaid credit left. |
+| `vastop_account_spend_dollars_per_hour` | Price of all rentals on the account, also those the operator does not manage. |
+| `vastop_account_autobilling_threshold_dollars` | Credit below which Vast.ai charges the card; 0 without autobilling. |
+| `vastop_account_last_success_timestamp_seconds` | When the account was last read, 0 if never. |
+
+Hours left: `vastop_account_credit_dollars / (vastop_account_spend_dollars_per_hour > 0)`.
+Traffic is billed too but is in none of the prices. The account metrics cover the
+operator's own key (`vastApiKey`) only. Accounts used through `apiKeySecretRef` have
+no credit metric and no credit alert. The account is read every 5 minutes; after an
+hour without an answer its series disappear, except the time of the last success.
 
 The operator watches **all namespaces** (the entrypoint hard-codes kopf
 `clusterwide=True`), which is why the RBAC is a ClusterRole with `get` on
