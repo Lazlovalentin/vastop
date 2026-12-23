@@ -14,6 +14,7 @@
   (list "WorkerUnhealthy" "VastWorkerUnhealthy" "critical" "worker is unhealthy" "The rental runs but the worker health check keeps failing.")
   (list "LaunchTimedOut" "VastInstanceLaunchTimedOut" "warning" "does not start" "The rental is paid for but did not reach Running within launchTimeoutSeconds.")
   (list "OperationBlocked" "VastOperationBlocked" "critical" "needs a person: launches are blocked" "Vast.ai has rentals for this VastInstance that the operator did not record. It launches nothing until they are removed.")
+  (list "SpendLimitReached" "VastSpendLimitReached" "critical" "is not launched: spend limit reached" "The rental would exceed the hourly spend limit of the account or the group. An existing rental is kept, but one that is about to expire gets no replacement.")
 }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule

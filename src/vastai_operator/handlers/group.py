@@ -311,8 +311,11 @@ def _sync_surge(
     """Children created before maxSurge/spreadBy existed or changed get the
     current surge settings; the VastInstance reads them on each launch."""
     for cname, child in children.items():
-        if (child.get("spec") or {}).get("surge") != surge_spec:
-            _patch_child_spec(namespace, cname, {"surge": surge_spec}, logger)
+        current = (child.get("spec") or {}).get("surge") or {}
+        if current != surge_spec:
+            # A merge patch removes a setting only with an explicit null.
+            removed = dict.fromkeys(current.keys() - surge_spec.keys())
+            _patch_child_spec(namespace, cname, {"surge": {**removed, **surge_spec}}, logger)
 
 
 def _needs_offer(child: dict[str, Any], pool_ids: Any) -> bool:
@@ -325,11 +328,14 @@ def _needs_offer(child: dict[str, Any], pool_ids: Any) -> bool:
 
 
 def _surge_spec(group: str, spec: dict[str, Any], pool: Pool) -> dict[str, Any]:
-    return {
+    surge_spec = {
         "group": group,
         "maxSurge": max(1, int(spec.get("maxSurge", 1))),
         "spreadBy": list(pool.spread_by),
     }
+    if spec.get("maxHourlyCostUSD") is not None:
+        surge_spec["maxHourlyCostUSD"] = spec["maxHourlyCostUSD"]
+    return surge_spec
 
 
 class _Free:
@@ -430,6 +436,26 @@ def _write_status(
         patch.status["message"] = (
             f"{ready}/{desired} running; {created} launching"
         )
+    _show_refusals(patch, children, missing=ready < desired)
+
+
+def _show_refusals(
+    patch: kopf.Patch, children: dict[str, dict[str, Any]], *, missing: bool
+) -> None:
+    """Launches of the children that a spend limit refused; they retry themselves."""
+    refused = {
+        name: held["message"]
+        for name, child in sorted(children.items())
+        if (held := (child.get("status") or {}).get("spendLimit"))
+    }
+    if not refused:
+        return
+    name, message = next(iter(refused.items()))
+    if missing:
+        patch.status["phase"] = "Degraded"
+    patch.status["message"] += (
+        f"; spend limit refuses launches of {len(refused)} replicas, {name}: {message}"
+    )
 
 
 def _create_child(

@@ -18,6 +18,7 @@ INSTANCE_STOPPED = "InstanceStopped"
 WORKER_UNHEALTHY = "WorkerUnhealthy"
 LAUNCH_TIMED_OUT = "LaunchTimedOut"
 OPERATION_BLOCKED = "OperationBlocked"
+SPEND_LIMIT_REACHED = "SpendLimitReached"
 
 PROBLEMS = (
     INSTANCE_TERMINATED,
@@ -27,6 +28,7 @@ PROBLEMS = (
     WORKER_UNHEALTHY,
     LAUNCH_TIMED_OUT,
     OPERATION_BLOCKED,
+    SPEND_LIMIT_REACHED,
 )
 
 # Part of the message when a rental runs another template than the one asked for.
@@ -79,8 +81,10 @@ def rental_gone(status: dict[str, Any]) -> bool:
 
 
 def current_problems(status: dict[str, Any]) -> set[str]:
-    """The rental has at most one problem; a blocked operation comes on top."""
+    """The rental has at most one problem; what keeps launches back comes on top."""
     problems = {OPERATION_BLOCKED} if status.get("operationBlocked") else set()
+    if status.get("spendLimit"):
+        problems.add(SPEND_LIMIT_REACHED)
     rental = _rental_problem(status)
     if rental:
         problems.add(rental)

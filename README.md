@@ -59,6 +59,12 @@ kubectl get vastorders,vastinstances -w
 The operator writes `VastTemplate`s to Vast.ai only with `VAST_TEMPLATE_MODE=manage`
 (chart value `config.templateMode`).
 
+## Spend limits
+
+Off by default: the chart value `config.maxHourlyCostUSD` limits what the whole
+Vast.ai account costs per hour, `spec.maxHourlyCostUSD` a `VastInstanceGroup`. See the
+[chart README](deploy/helm/vastai-operator/README.md#spend-limits).
+
 ## Alerts
 
 The operator serves Prometheus metrics; the chart can install a `PodMonitor` and

@@ -39,6 +39,9 @@ config:
   # preserve: templates on Vast.ai belong to CI; the operator never creates or
   # deletes one. manage: a VastTemplate creates, replaces and deletes them.
   templateMode: preserve        # VAST_TEMPLATE_MODE
+  # Ceiling on what ALL rentals of the Vast.ai account cost per hour, also those
+  # the operator does not manage. It refuses launches and destroys nothing.
+  maxHourlyCostUSD: ""          # VAST_MAX_HOURLY_COST_USD (empty = no limit)
 
 # What templateRef.version may use. Manifests cannot change this. It holds no
 # versions or hashes: the operator finds <name>-v<version> on Vast.ai.

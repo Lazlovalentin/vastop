@@ -67,6 +67,17 @@ spec:
                   description: |
                     How many children may hold a second (replacement) rental at
                     once during a blue-green update or pre-expiry rollover.
+                maxHourlyCostUSD:
+                  type: number
+                  minimum: 0
+                  exclusiveMinimum: true
+                  description: |
+                    Ceiling on what all rentals of the group cost per hour
+                    (placement.maxHourlyCostUSD of the VastOrder limits one offer),
+                    replacements included. A launch above it is refused and tried
+                    again; no rental is destroyed. Leave room for maxSurge extra
+                    rentals, or blue-green updates and pre-expiry rollovers are
+                    refused as well. Unset: no ceiling.
                 instanceTemplate:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
@@ -99,7 +110,8 @@ spec:
                   description: |
                     Ready = all replicas Running and updated. Updating = all
                     Running, some not on the current spec. Scaling = children still
-                    coming up. Degraded = fewer distinct offers than replicas.
+                    coming up. Degraded = fewer distinct offers than replicas, or a
+                    spend limit refuses a missing one.
                 message:
                   type: string
                 replicas:

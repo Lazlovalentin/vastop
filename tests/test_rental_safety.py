@@ -9,9 +9,10 @@ import kopf
 import pytest
 
 from tests.test_launch_timeout import ALWAYS, _stuck, _tick, _watch
-from tests.test_operations import NS, World, world  # noqa: F401
+from tests.test_operations import NS, World, logger, world  # noqa: F401
+from tests.test_spend import _no_claims, limit  # noqa: F401
 from vastai_operator import resolver
-from vastai_operator.handlers import group, instance
+from vastai_operator.handlers import alert, group, instance
 
 
 def _remembered(world: World) -> list[dict[str, Any]]:
@@ -67,3 +68,62 @@ def test_an_offer_of_an_unknown_machine_is_not_rented(world: World, key: str) ->
     assert resolver.fetch_order_pick(NS, "ord").offer_id == 1
     order["spec"] = {"placement": {key: [77]}}
     assert resolver.fetch_order_pick(NS, "ord").offer_id == 2
+
+
+# ---------- with a spend limit ----------
+
+
+def _same_machine(world: World, *offers: int) -> None:
+    """Put these offers on machine 10, the one of offer 1."""
+    for offer in world.k8s.objects[("vastorders", "ord")]["status"]["matchingOffers"]:
+        if offer["id"] in offers:
+            offer["machineId"] = 10
+
+
+async def test_a_launch_timeout_does_not_leave_the_machine_for_too_expensive_ones(
+    world: World, limit: Any
+) -> None:
+    """The only offer that fits is on the machine that does not come up."""
+    await _stuck(world, ALWAYS)
+    rental = world.status["instanceId"]
+    _same_machine(world, 2)
+    world.k8s.objects[("vastorders", "ord")]["status"]["matchingOffers"][2]["pricePerHour"] = 9.0
+    limit(1.0)
+    await world.run(instance.sync_status)
+    assert world.status["instanceId"] == rental
+    assert list(world.rentals) == [rental]
+    assert "offer 3 at $9.000/h" in world.status["spendLimit"]["message"]
+    assert _remembered(world) == []
+
+
+@pytest.mark.parametrize("ceiling", [None, 100.0])
+async def test_a_failed_machine_is_left_also_under_a_limit(
+    world: World, limit: Any, ceiling: float | None
+) -> None:
+    """The Order learns of the failure after the offers under the limit are chosen."""
+    limit(ceiling)
+    await world.launch()
+    assert world.status["machineId"] == 10
+    _same_machine(world, 2)
+    world.status["phase"] = "Failed"
+    world.status["message"] = "Container failed to start"
+    assert await alert._do_recreate(
+        namespace=NS, instance_name="inst", instance_obj=world.obj, logger=logger
+    )
+    assert world.status["machineId"] == 30
+
+
+async def test_a_vastalert_keeps_a_late_rental_when_nothing_else_fits(
+    world: World, limit: Any
+) -> None:
+    await _stuck(world)
+    rental = world.status["instanceId"]
+    assert await _tick(world) == {"LaunchTimedOut"}
+    _same_machine(world, 2)
+    world.k8s.objects[("vastorders", "ord")]["status"]["matchingOffers"][2]["pricePerHour"] = 9.0
+    limit(1.0)
+    with pytest.raises(kopf.TemporaryError, match="offer 3 at"):
+        await alert._do_recreate(
+            namespace=NS, instance_name="inst", instance_obj=world.obj, logger=logger
+        )
+    assert list(world.rentals) == [rental]

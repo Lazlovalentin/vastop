@@ -197,6 +197,7 @@ def serving_status(rental: dict[str, Any], instance_id: int, launched_at: str) -
         "healthExternalPort": None,
         "launchTimedOut": None,
         "operation": None,
+        "spendLimit": None,
     }
 
 
@@ -215,6 +216,7 @@ def replacement_status(
         "rolloverReason": reason,
         "rolloverRequireHealthy": require_healthy,
         "operation": None,
+        "spendLimit": None,
     }
 
 

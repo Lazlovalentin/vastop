@@ -21,13 +21,14 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import failed_machines, launch_timeout, operations, releases, surge
+from .. import failed_machines, launch_timeout, operations, releases, spend, surge
 from ..config import CONFIG
-from ..launcher import LaunchError, launch_instance, was_launched
+from ..launcher import LaunchError, check_budget, launch_instance, was_launched
 from ..problems import (
     LAUNCH_TIMED_OUT,
     OPERATION_BLOCKED,
     RENTAL_EXPIRED,
+    SPEND_LIMIT_REACHED,
     current_problems,
     lost_rental,
     machine_at_fault,
@@ -179,7 +180,11 @@ async def _do_recreate(
         if _still_broken(instance_obj.get("status") or {}) and not _still_broken(live["status"]):
             logger.info("VastInstance %s recovered by now; not recreating", instance_name)
             return None
-        return await _recreate(ref, live["spec"], live["status"], logger)
+        try:
+            return await _recreate(ref, live["spec"], live["status"], logger)
+        except spend.SpendLimitReached as exc:
+            await operations.store(ref, {"spendLimit": spend.refusal_status(exc)})
+            raise
 
 
 async def _is_running(client: VastClient, instance_id: int) -> bool:
@@ -229,7 +234,7 @@ async def _recreate(
     # The old rental may still be running (e.g. WorkerUnhealthy fires while
     # the container is up). Destroy it first so we don't pay for two.
     old_id = instance_status.get("instanceId")
-    template = None
+    template = offers = None
     if old_id:
         client = VastClient(
             api_key=resolve_api_key(instance_spec, namespace), owner_uid=ref.uid
@@ -240,8 +245,12 @@ async def _recreate(
                 logger.info("VastInstance %s runs by now; not recreating", instance_name)
                 return None
             where = launch_timeout.elsewhere(instance_spec, instance_status, ref)
-        template = await releases.prepare(
-            client, instance_spec, operations.Journal(ref, operations.SERVING, instance_status)
+        journal = operations.Journal(ref, operations.SERVING, instance_status)
+        template = await releases.prepare(client, instance_spec, journal)
+        problem = ", ".join(sorted(current_problems(instance_status)))
+        at_fault = bool(problem) and machine_at_fault(instance_status)
+        offers = await check_budget(
+            client, instance_spec, journal, where=where, machine_failed=at_fault
         )
         try:
             await client.destroy_instance(int(old_id))
@@ -249,15 +258,14 @@ async def _recreate(
             # It may still be running; launching now would pay for two.
             raise kopf.TemporaryError(f"Destroy before recreate failed: {exc}", delay=60) from exc
         logger.info("Destroyed stale Vast.ai instance %s before recreate", old_id)
-        problem = ", ".join(sorted(current_problems(instance_status)))
-        if problem and machine_at_fault(instance_status):
+        if at_fault:
             await failed_machines.remember(namespace, instance_status, problem)
 
     try:
         result = await launch_instance(
             instance_spec, namespace,
             journal=operations.Journal(ref, operations.SERVING, instance_status),
-            template=template, **where,
+            template=template, offers=offers, **where,
         )
     except LaunchError as exc:
         raise kopf.TemporaryError(f"Recreate failed: {exc}", delay=60) from exc
@@ -382,4 +390,6 @@ async def watch(
 
 
 def _still_broken(instance_status: dict[str, Any]) -> bool:
-    return bool(current_problems(instance_status) - {OPERATION_BLOCKED})
+    return bool(
+        current_problems(instance_status) - {OPERATION_BLOCKED, SPEND_LIMIT_REACHED}
+    )
