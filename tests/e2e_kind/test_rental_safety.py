@@ -81,7 +81,8 @@ def test_the_account_limit_holds_for_a_group_and_gives_way_when_there_is_room(
     group = wait_until(refused, timeout=120, what="the group reports the limit")
     assert group["phase"] == "Degraded"
     assert "of at most $1.000/h" in group["message"]
-    assert len(fake.instances()) == 2
+    # The refusal can come first: launches on their way count too.
+    wait_until(lambda: len(fake.instances()) == 2, what="two rentals")
     assert _spent(fake) <= LIMIT
 
     limited.patch_spec("vastinstancegroups", "pool", {"replicas": 2})
@@ -104,7 +105,7 @@ def test_an_update_over_the_limit_keeps_the_rental(limited: Cluster, fake: FakeA
     for offer in (102, 103, 104):
         fake.remove_offer(offer)
     fake.add_offers({"id": 301, "dph_total": 1.5})
-    limited.apply(order_cr("dear", price={"maxPerHour": 5.0}))
+    limited.apply(order_cr("dear", price={"maxPerHour": 5.0}, refreshIntervalSeconds=30))
     wait_until(
         lambda: limited.status("vastorders", "dear").get("cheapestOfferId") == 301,
         what="only the dear offer",

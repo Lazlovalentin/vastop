@@ -514,11 +514,41 @@ async def test_a_new_leader_counts_launches_that_are_not_listed_yet(
 
     world.rentals.clear()
     vast_client._inventory.clear()
-    del world.status["operation"]["costPerHour"]
-    assert "has no price" in await spent()
+    for bad in (None, -5, "a lot", float("nan")):
+        world.status["operation"]["costPerHour"] = bad
+        assert "has no price" in await spent()
     world.status["operation"]["startedAt"] = "2020-01-01T00:00:00+00:00"
     budget = await spend.open_budget(VastClient(api_key="k"), SPEC, _second(world))
     assert budget.fits(_pick(price=0.3), 10), "too old to be on its way"
+
+
+async def test_a_launch_settled_while_the_budget_is_read_counts(
+    world: World, monkeypatch: pytest.MonkeyPatch, limit: Any
+) -> None:
+    limit(0.35)
+    await world.run(instance.on_create, crash=True)
+    rental = world.rentals.popitem()
+    vast_client._inventory.clear()
+    client = VastClient(api_key="k")
+    await client.list_instances()  # a listing without the rental is cached
+    spend.reset()
+    read = spend.recorded_launches
+
+    async def settled_right_after() -> Any:
+        found = await read()
+        world.rentals[rental[0]] = rental[1]
+        world.status["operation"] = None
+        return found
+
+    async def settled_right_before() -> Any:
+        world.rentals[rental[0]] = rental[1]
+        world.status["operation"] = None
+        return await read()
+
+    for settled in (settled_right_after, settled_right_before):
+        monkeypatch.setattr(spend, "recorded_launches", settled)
+        budget = await spend.open_budget(client, SPEC, _second(world))
+        assert not budget.fits(_pick(price=0.3), 10)
 
 
 async def test_a_recorded_launch_of_another_group_does_not_count(

@@ -39,8 +39,6 @@ if TYPE_CHECKING:
 
 # A running rental reports a slightly other price than its offer.
 TOLERANCE = 0.02
-# Reuses the listing Journal.open fetched just before.
-INVENTORY_MAX_AGE_SECONDS = 10.0
 # From the check before a destroy until the create that follows.
 RESERVED_SECONDS = 120.0
 # How long the listing may lag behind a create that was answered.
@@ -234,9 +232,10 @@ class Budget:
             if (launch.uid == self.uid or launch.label in listed | claimed
                     or (limit.group is not None and launch.uid not in limit.uids)):
                 continue
-            if launch.cost is None:
+            cost = _price(launch.cost)
+            if cost is None:
                 return f"{limit.what} is limited, but launch {launch.label} has no price"
-            coming += launch.cost
+            coming += cost
         return committed_cost(rows.values()) + coming
 
 
@@ -257,7 +256,10 @@ async def open_budget(client: VastClient, spec: dict[str, Any], journal: Journal
     if not limits:
         return Budget(ref.uid)
 
-    rows = await client.list_instances(max_age=INVENTORY_MAX_AGE_SECONDS)
+    # Records first, then a fresh listing: a launch that is settled in between is
+    # in both. The other way round it would be in neither.
+    recorded = await recorded_launches()
+    rows = await client.list_instances()
     replaces, freed = None, 0.0
     if journal.slot == SERVING:
         if journal.seen.get("instanceId"):
@@ -267,7 +269,6 @@ async def open_budget(client: VastClient, spec: dict[str, Any], journal: Journal
         if held and held.expires > time.monotonic() and replaces in (None, held.replaces):
             # Already destroyed: the listing may no longer say what it cost.
             replaces, freed = held.replaces, max(freed, held.freed)
-    recorded = await recorded_launches()
     return Budget(ref.uid, tuple(limits), rows, recorded, group, replaces, freed)
 
 

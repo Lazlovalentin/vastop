@@ -117,7 +117,7 @@ class RecordedLaunch:
 
     uid: str
     label: str
-    cost: float | None  # USD per hour, None = unknown
+    cost: Any  # USD per hour as recorded; not checked
 
 
 async def recorded_launches() -> list[RecordedLaunch]:
@@ -136,7 +136,7 @@ async def recorded_launches() -> list[RecordedLaunch]:
         age = seconds_since(operation.get("startedAt"))
         if age is None or age < CONFIG.create_settle_seconds:
             launches.append(RecordedLaunch(
-                str(obj["metadata"]["uid"]), operation["label"], operation.get("costPerHour")
+                str(obj["metadata"]["uid"]), str(operation.get("label")), operation.get("costPerHour")
             ))
     return launches
 
