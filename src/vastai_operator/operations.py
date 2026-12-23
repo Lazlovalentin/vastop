@@ -111,6 +111,36 @@ async def read_live(ref: Ref) -> dict[str, Any]:
     return live
 
 
+@dataclass(frozen=True)
+class RecordedLaunch:
+    """A create that may have been sent and has no recorded result yet."""
+
+    uid: str
+    label: str
+    cost: float | None  # USD per hour, None = unknown
+
+
+async def recorded_launches() -> list[RecordedLaunch]:
+    """Of all VastInstances. Older records count as "nothing was rented", as in
+    :func:`settle`."""
+    listing = await asyncio.to_thread(
+        lambda: _custom().list_cluster_custom_object(
+            group=CONFIG.api_group, version=CONFIG.api_version, plural=CONFIG.kind_plural
+        )
+    )
+    launches = []
+    for obj in cast(dict[str, Any], listing)["items"]:
+        operation = (obj.get("status") or {}).get("operation")
+        if not operation:
+            continue
+        age = seconds_since(operation.get("startedAt"))
+        if age is None or age < CONFIG.create_settle_seconds:
+            launches.append(RecordedLaunch(
+                str(obj["metadata"]["uid"]), operation["label"], operation.get("costPerHour")
+            ))
+    return launches
+
+
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -302,8 +332,11 @@ class Journal:
         self.generation = int(status.get("launchGeneration") or 0)
         return status
 
-    async def begin(self, rental: dict[str, Any]) -> str:
-        """Store the intent; returns the label the rental must carry."""
+    async def begin(self, rental: dict[str, Any], cost: float | None = None) -> str:
+        """Store the intent; returns the label the rental must carry.
+
+        ``cost`` (USD per hour) counts against the spend limits until the rental
+        is listed, also for an operator that takes over."""
         operation_id = uuid.uuid4().hex[:12]
         operation = {
             "id": operation_id,
@@ -313,6 +346,7 @@ class Journal:
             "reason": self.reason,
             "requireHealthy": self.require_healthy,
             "rental": rental,
+            "costPerHour": cost,
         }
         for _ in range(_WRITE_ATTEMPTS):
             version = await _write_status(

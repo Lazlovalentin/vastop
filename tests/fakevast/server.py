@@ -128,7 +128,8 @@ class FakeVast:
                 "cpu_ram": 64000,
                 "cpu_cores_effective": 16,
                 "disk_space": 200,
-                "dph_total": 0.30,
+                "dph_total": 0.30,  # with a disk of 5 GB, as the SDK asks for
+                "storage_cost": 0.0,  # USD per GB and month
                 "min_bid": 0.10,
                 "reliability2": 0.99,
                 "inet_down": 500,
@@ -176,6 +177,9 @@ class FakeVast:
                 template = next(
                     (t for t in self.templates.values() if t["hash_id"] == wanted), None
                 )
+            bid = body.get("price")
+            billed_gb = float(body.get("disk") or 0) - (0 if bid else 5)
+            storage = offer["storage_cost"] * max(0.0, billed_gb) / 720
             row = {
                 "id": iid,
                 "machine_id": offer["machine_id"],
@@ -187,9 +191,9 @@ class FakeVast:
                 "status_msg": "pulling image",
                 "public_ipaddr": self.public_ip,
                 "ssh_port": 22000 + (iid % 1000),
-                "dph_total": float(body.get("price") or offer["dph_total"]),
+                "dph_total": float(bid or offer["dph_total"]) + storage,
                 "storage_total_cost": 0.01,  # part of dph_total
-                "is_bid": body.get("price") is not None,
+                "is_bid": bid is not None,
                 "min_bid": offer["min_bid"],
                 "start_date": time.time(),
                 "end_date": None,

@@ -7,8 +7,10 @@ What is spent comes from the account inventory, so rentals the operator does
 not manage count too, a stopped one at its full price because it can resume.
 The inventory does not show a create that is still on its way. An in-process
 claim covers that gap: it is taken in the same step as the check, without an
-await in between, so two launches cannot pass on the same room. Claims expire,
-and after a restart of the operator the inventory shows what they stood for.
+await in between, so two launches cannot pass on the same room. An operator
+that takes over has no claims: it counts the launches recorded in
+``status.operation``. Neither is kept per account, because two API keys can
+belong to one: with several accounts a launch may wait for another one's.
 
 A replacement that destroys first does not count the rental it gives up, and it
 is always allowed when it costs no more than that one.
@@ -28,13 +30,14 @@ import kopf
 from . import surge
 from .config import CONFIG
 from .labels import owner_uid
-from .operations import SERVING, Journal
+from .operations import SERVING, Journal, RecordedLaunch, recorded_launches
+from .vast_client import SEARCH_DISK_GB
 
 if TYPE_CHECKING:
     from .resolver import OrderPick
     from .vast_client import VastClient
 
-# A running rental reports a slightly other price than its offer (storage).
+# A running rental reports a slightly other price than its offer.
 TOLERANCE = 0.02
 # Reuses the listing Journal.open fetched just before.
 INVENTORY_MAX_AGE_SECONDS = 10.0
@@ -42,6 +45,7 @@ INVENTORY_MAX_AGE_SECONDS = 10.0
 RESERVED_SECONDS = 120.0
 # How long the listing may lag behind a create that was answered.
 CONFIRMED_SECONDS = 60.0
+HOURS_PER_MONTH = 720  # how Vast.ai turns the storage price into an hourly one
 
 
 class LaunchHeld(kopf.TemporaryError):
@@ -54,7 +58,6 @@ class SpendLimitReached(LaunchHeld):
 
 @dataclass(frozen=True)
 class _Claim:
-    account: str
     group: tuple[str, str] | None
     cost: float
     expires: float
@@ -91,10 +94,18 @@ def committed_cost(instances: Iterable[dict[str, Any]]) -> float:
     return sum(_price(row.get("dph_total")) or 0.0 for row in instances)
 
 
-def offer_price(pick: OrderPick) -> float | None:
-    """What renting this offer costs per hour: for a bid the bid. None = unknown."""
+def offer_price(pick: OrderPick, disk_gb: float) -> float | None:
+    """USD per hour of this offer with this disk. None = unknown.
+
+    A bid is for the machine alone; the price of an offer has a small disk in it.
+    """
     bid = pick.rental_type == "interruptible"
-    return _price(pick.bid_price_per_hour if bid else pick.price_per_hour) or None
+    price = _price(pick.bid_price_per_hour if bid else pick.price_per_hour)
+    storage = _price(pick.storage_cost)
+    if not price or storage is None:
+        return None
+    extra_gb = disk_gb if bid else max(0.0, disk_gb - SEARCH_DISK_GB)
+    return price + storage * extra_gb / HOURS_PER_MONTH
 
 
 def _usd(value: float) -> str:
@@ -121,9 +132,9 @@ class Budget:
     """The ceilings that apply to one launch, on one listing of the account."""
 
     uid: str
-    account: str = ""
     limits: tuple[_Limit, ...] = ()
     rows: list[dict[str, Any]] = field(default_factory=list)
+    recorded: list[RecordedLaunch] = field(default_factory=list)
     group: tuple[str, str] | None = None
     replaces: int | None = None
     freed: float = 0.0
@@ -131,8 +142,8 @@ class Budget:
     refusal: SpendLimitReached | None = None
     _refused_price: float = math.inf
 
-    def fits(self, pick: OrderPick) -> bool:
-        price = offer_price(pick)
+    def fits(self, pick: OrderPick, disk_gb: float) -> bool:
+        price = offer_price(pick, disk_gb)
         reason = self._why_not(price)
         if reason is None:
             return True
@@ -145,19 +156,19 @@ class Budget:
             )
         return False
 
-    def reserve(self, picks: list[OrderPick]) -> None:
+    def reserve(self, picks: list[OrderPick], disk_gb: float) -> None:
         """Hold room for the most expensive of ``picks`` until the launch."""
-        self._claim(max(offer_price(p) or 0.0 for p in picks))
+        self._claim(max(offer_price(p, disk_gb) or 0.0 for p in picks))
 
-    def claim(self, pick: OrderPick) -> bool:
+    def claim(self, pick: OrderPick, disk_gb: float) -> bool:
         """Check and claim in one step. False = too expensive, try another."""
         if not self.limits:
             return True
-        if not self.fits(pick):
+        if not self.fits(pick, disk_gb):
             return False
         held = _claims.get(self.uid)
         reserved = held.cost if held and held.label is None else 0.0
-        self._claim(max(reserved, offer_price(pick) or 0.0))
+        self._claim(max(reserved, offer_price(pick, disk_gb) or 0.0))
         return True
 
     def sending(self, label: str) -> None:
@@ -175,7 +186,7 @@ class Budget:
 
     def _claim(self, cost: float) -> None:
         _claims[self.uid] = _Claim(
-            self.account, self.group, cost, time.monotonic() + RESERVED_SECONDS,
+            self.group, cost, time.monotonic() + RESERVED_SECONDS,
             self.replaces, self.freed,
         )
 
@@ -202,7 +213,7 @@ class Budget:
         claims = [
             c for uid, c in _claims.items()
             if uid != self.uid and c.expires > now
-            and (c.account == self.account if limit.group is None else c.group == limit.group)
+            and limit.group in (None, c.group)
         ]
         given_up = {self.replaces} | {c.replaces for c in claims if c.label}
         rows = {
@@ -218,6 +229,14 @@ class Budget:
             if c.label is None or c.label not in listed:
                 old = rows.get(c.replaces) if c.replaces is not None else None
                 coming += max(0.0, c.cost - committed_cost([old] if old else []))
+        claimed = {c.label for c in _claims.values()}
+        for launch in self.recorded:
+            if (launch.uid == self.uid or launch.label in listed | claimed
+                    or (limit.group is not None and launch.uid not in limit.uids)):
+                continue
+            if launch.cost is None:
+                return f"{limit.what} is limited, but launch {launch.label} has no price"
+            coming += launch.cost
         return committed_cost(rows.values()) + coming
 
 
@@ -248,7 +267,8 @@ async def open_budget(client: VastClient, spec: dict[str, Any], journal: Journal
         if held and held.expires > time.monotonic() and replaces in (None, held.replaces):
             # Already destroyed: the listing may no longer say what it cost.
             replaces, freed = held.replaces, max(freed, held.freed)
-    return Budget(ref.uid, client.account_key, tuple(limits), rows, group, replaces, freed)
+    recorded = await recorded_launches()
+    return Budget(ref.uid, tuple(limits), rows, recorded, group, replaces, freed)
 
 
 def refusal_status(exc: SpendLimitReached, at_stake: str = "") -> dict[str, str]:

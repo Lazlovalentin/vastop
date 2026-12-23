@@ -165,6 +165,7 @@ async def _refresh_offers(
             "gpuName": p.raw.gpu_name,
             "numGpus": p.raw.num_gpus,
             "pricePerHour": p.raw.dph_total,
+            "storageCostPerGBMonth": p.raw.storage_cost,
             "diskSpace": p.raw.disk_space,
             "inetDown": p.raw.inet_down,
             "inetUp": p.raw.inet_up,

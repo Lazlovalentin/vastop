@@ -70,6 +70,7 @@ async def check_budget(
     *,
     where: dict[str, set[Any]] | None = None,
     machine_failed: bool = False,
+    template: TemplateSpec | None = None,
 ) -> list[OrderPick] | None:
     """Before a rental is destroyed to replace it: would the new one fit?
 
@@ -80,6 +81,7 @@ async def check_budget(
 
     ``machine_failed`` puts every offer on the machine of the old rental last:
     the Order remembers it only after the destroy, too late for this list.
+    ``template`` is needed for a versioned reference; its disk is part of the price.
     """
     budget = await spend.open_budget(client, spec, journal)
     if not budget.limits:
@@ -91,6 +93,7 @@ async def check_budget(
         where = {"exclude_offers": offers, "exclude_hosts": hosts,
                  "avoid_offers": set() if old_offer is None else {int(old_offer)}}
     try:
+        template = template or fetch_template(ref.namespace, spec["templateRef"]["name"])
         candidates = fetch_order_candidates(
             ref.namespace, order_ref["name"], offer_id=order_ref.get("offerId"),
             exclude=where["exclude_offers"], avoid=where["avoid_offers"],
@@ -102,10 +105,10 @@ async def check_budget(
     failed = seen.get("machineId") if machine_failed else None
     if failed is not None:
         candidates.sort(key=lambda pick: pick.machine_id == int(failed))
-    fitting = [pick for pick in candidates if budget.fits(pick)][:MAX_OFFER_ATTEMPTS]
+    fitting = [pick for pick in candidates if budget.fits(pick, template.disk_gb)][:MAX_OFFER_ATTEMPTS]
     if not fitting and budget.refusal:
         raise budget.refusal
-    budget.reserve(fitting)
+    budget.reserve(fitting, template.disk_gb)
     return fitting
 
 
@@ -169,9 +172,11 @@ async def launch_instance(
     for pick in candidates:
         if len(refusals) == MAX_OFFER_ATTEMPTS:
             break
-        if not budget.claim(pick):
+        if not budget.claim(pick, template.disk_gb):
             continue
-        label = await journal.begin(rental_record(template, pick))
+        label = await journal.begin(
+            rental_record(template, pick), spend.offer_price(pick, template.disk_gb)
+        )
         budget.sending(label)
         try:
             injected = await _launch_env(template, journal, label)

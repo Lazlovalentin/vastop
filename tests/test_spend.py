@@ -22,7 +22,7 @@ from tests.test_operations import (  # noqa: F401 -- fixture
     logger,
     world,
 )
-from vastai_operator import operations, spend, vast_client
+from vastai_operator import operations, spend, surge, vast_client
 from vastai_operator.config import OperatorConfig
 from vastai_operator.handlers import alert, instance
 from vastai_operator.launcher import LaunchError, launch_instance
@@ -59,17 +59,21 @@ def _offers(world: World, *prices: float) -> None:
     """Replace what the Order found; the ids start at 11."""
     status = world.k8s.objects[("vastorders", "ord")]["status"]
     status["matchingOffers"] = [
-        {"id": i, "pricePerHour": p, "machineId": i * 10, "hostId": i * 100}
+        {"id": i, "pricePerHour": p, "machineId": i * 10, "hostId": i * 100,
+         "storageCostPerGBMonth": 0.0}
         for i, p in enumerate(prices, 11)
     ]
     for i, p in enumerate(prices, 11):
         world.vast.add_offer({"id": i, "dph_total": p})
 
 
-def _pick(offer: int = 1, price: float = 1.0, bid: float | None = None) -> OrderPick:
+def _pick(
+    offer: int = 1, price: float = 1.0, bid: float | None = None, storage: float | None = 0.0
+) -> OrderPick:
     return OrderPick(
         name="ord", generation=1, offer_id=offer, price_per_hour=price,
         rental_type="on-demand" if bid is None else "interruptible", bid_price_per_hour=bid,
+        storage_cost=storage,
     )
 
 
@@ -93,11 +97,11 @@ def test_committed_cost_ignores_what_is_not_a_price() -> None:
 
 
 def test_a_bid_costs_the_bid() -> None:
-    assert spend.offer_price(_pick(price=1.0)) == 1.0
-    assert spend.offer_price(_pick(price=1.0, bid=0.4)) == 0.4
+    assert spend.offer_price(_pick(price=1.0), 10) == 1.0
+    assert spend.offer_price(_pick(price=1.0, bid=0.4), 10) == 0.4
     unknown = dataclasses.replace(_pick(), rental_type="interruptible")
-    assert spend.offer_price(unknown) is None
-    assert spend.offer_price(_pick(price=0.0)) is None
+    assert spend.offer_price(unknown, 10) is None
+    assert spend.offer_price(_pick(price=0.0), 10) is None
 
 
 @pytest.mark.parametrize(("raw", "value"), [("", None), (" ", None), ("12.5", 12.5)])
@@ -408,12 +412,12 @@ async def test_a_reservation_counts_only_what_it_adds(world: World, limit: Any) 
     client = VastClient(api_key="k", owner_uid=REF.uid)
     mine = await spend.open_budget(client, SPEC, Journal(REF, operations.SERVING, world.status))
     assert (mine.replaces, mine.freed) == (iid, 0.1)
-    mine.reserve([_pick(price=0.3), _pick(price=0.2)])
+    mine.reserve([_pick(price=0.3), _pick(price=0.2)], 10)
     other = await spend.open_budget(client, SPEC, _second(world))
-    assert other.fits(_pick(price=0.7))
-    assert not other.fits(_pick(price=0.75))
+    assert other.fits(_pick(price=0.7), 10)
+    assert not other.fits(_pick(price=0.75), 10)
     assert "costs $0.300/h" in str(other.refusal)
-    assert mine.claim(_pick(price=0.2))
+    assert mine.claim(_pick(price=0.2), 10)
     assert spend._claims[REF.uid].cost == 0.3, "the reservation is not given up early"
 
 
@@ -432,14 +436,102 @@ async def test_a_launch_that_was_not_sent_gives_its_room_back(
     assert not spend._claims
 
 
-async def test_accounts_do_not_share_claims(world: World, limit: Any) -> None:
+async def test_two_keys_of_one_account_share_claims(world: World, limit: Any) -> None:
     limit(0.5)
-    journal = Journal(REF, operations.SERVING, {})
-    first = await spend.open_budget(VastClient(api_key="k"), SPEC, journal)
-    first.reserve([_pick(price=0.5)])
-    second = _second(world)
-    assert not (await spend.open_budget(VastClient(api_key="k"), SPEC, second)).fits(_pick(price=0.4))
-    assert (await spend.open_budget(VastClient(api_key="b"), SPEC, second)).fits(_pick(price=0.4))
+    first = await spend.open_budget(
+        VastClient(api_key="k"), SPEC, Journal(REF, operations.SERVING, {})
+    )
+    first.reserve([_pick(price=0.5)], 10)
+    second = await spend.open_budget(VastClient(api_key="b"), SPEC, _second(world))
+    assert not second.fits(_pick(price=0.4), 10)
+
+
+# ---------- the disk is part of the price ----------
+
+
+def test_the_disk_of_the_template_is_part_of_the_price() -> None:
+    """Numbers of a real offer: $0.36 with 5 GB is $0.397 with 200 GB."""
+    pick = _pick(price=0.36 + 0.4 / 3 * 5 / 720, storage=0.4 / 3)
+    assert spend.offer_price(pick, 200) == pytest.approx(0.397037, abs=1e-6)
+    assert spend.offer_price(pick, 1) == pick.price_per_hour
+    bid = _pick(bid=0.24, storage=0.24)
+    assert spend.offer_price(bid, 200) == pytest.approx(0.306667, abs=1e-6)
+    assert spend.offer_price(_pick(storage=None), 200) is None
+
+
+def _dear_disks(world: World) -> None:
+    """The 10 GB of the template add $0.50 per hour to every offer."""
+    for offer in world.k8s.objects[("vastorders", "ord")]["status"]["matchingOffers"]:
+        offer["storageCostPerGBMonth"] = 72.0
+        world.vast.offers[offer["id"]]["storage_cost"] = 72.0
+
+
+async def test_a_launch_is_checked_with_its_disk(world: World, limit: Any) -> None:
+    _dear_disks(world)
+    limit(0.65)
+    result = await launch_instance(SPEC, NS, journal=Journal(REF, operations.SERVING, {}))
+    assert world.rentals[result.instance_id]["dph_total"] == pytest.approx(0.6)
+    with pytest.raises(spend.SpendLimitReached, match="costs"):
+        await launch_instance(SPEC, NS, journal=_second(world))
+
+
+@DESTROY_FIRST
+async def test_a_disk_over_the_limit_keeps_the_rental(
+    world: World, limit: Any, replace: Any
+) -> None:
+    iid = await _serving(world)
+    _prepare(world, replace)
+    _dear_disks(world)
+    limit(0.35)
+    with contextlib.suppress(kopf.TemporaryError):
+        await replace(world, iid)
+    assert world.destroys() == []
+    assert "offer 2 at $0.700/h not rented" in _refusal(world)
+
+
+# ---------- an operator that takes over ----------
+
+
+async def test_a_new_leader_counts_launches_that_are_not_listed_yet(
+    world: World, limit: Any
+) -> None:
+    limit(0.35)
+    await world.run(instance.on_create, crash=True)
+    assert world.status["operation"]["costPerHour"] == pytest.approx(0.1)
+    rental = world.rentals.popitem()  # Vast.ai does not list it yet
+    spend.reset()  # the process that knew about it is gone
+    vast_client._inventory.clear()
+
+    async def spent() -> str:
+        budget = await spend.open_budget(VastClient(api_key="k"), SPEC, _second(world))
+        assert not budget.fits(_pick(price=0.3), 10)
+        return str(budget.refusal)
+
+    assert "costs $0.100/h" in await spent()
+    world.rentals[rental[0]] = rental[1]
+    vast_client._inventory.clear()
+    assert "costs $0.100/h" in await spent(), "listed now: counted once"
+
+    world.rentals.clear()
+    vast_client._inventory.clear()
+    del world.status["operation"]["costPerHour"]
+    assert "has no price" in await spent()
+    world.status["operation"]["startedAt"] = "2020-01-01T00:00:00+00:00"
+    budget = await spend.open_budget(VastClient(api_key="k"), SPEC, _second(world))
+    assert budget.fits(_pick(price=0.3), 10), "too old to be on its way"
+
+
+async def test_a_recorded_launch_of_another_group_does_not_count(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(surge, "_list_siblings", lambda *_: [])
+    await world.run(instance.on_create, crash=True)
+    world.rentals.clear()
+    spend.reset()
+    vast_client._inventory.clear()
+    spec = {**SPEC, "surge": {"group": "g", "maxSurge": 1, "maxHourlyCostUSD": 0.35}}
+    budget = await spend.open_budget(VastClient(api_key="k"), spec, _second(world))
+    assert budget.fits(_pick(price=0.35), 10)
 
 
 # ---------- replacements that run next to the old rental ----------

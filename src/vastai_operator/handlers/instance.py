@@ -411,13 +411,14 @@ def _refusal_shown(
 
 async def _check_budget(
     client: VastClient, spec: dict[str, Any], status: dict[str, Any], patch: kopf.Patch, ref: Ref,
-    *, where: dict[str, set[Any]] | None = None, machine_failed: bool = False,
+    *, template: TemplateSpec | None, where: dict[str, set[Any]] | None = None,
+    machine_failed: bool = False,
 ) -> list[OrderPick] | None:
     """The last check before a destroy: a refusal must not cost the rental."""
     with _refusal_shown(status, patch, ref, "The rental is kept instead of replaced: "):
         return await check_budget(
             client, spec, Journal(ref, operations.SERVING, status),
-            where=where, machine_failed=machine_failed,
+            where=where, machine_failed=machine_failed, template=template,
         )
 
 
@@ -455,7 +456,7 @@ async def _replace_after_ref_change(
 
     template = await _check_launchable(client, spec, status, ref)
     await _refuse_same_launch(client, spec, status, template)
-    offers = await _check_budget(client, spec, status, patch, ref)
+    offers = await _check_budget(client, spec, status, patch, ref, template=template)
     await client.destroy_instance(int(status["instanceId"]))
     patch.status["instanceId"] = None
     patch.status["phase"] = "Resolving"
@@ -879,7 +880,7 @@ async def _recreate_after_drift(
     client = _client_for(spec, ref)
     template = await _check_launchable(client, spec, status, ref)
     await _refuse_same_launch(client, spec, status, template)
-    offers = await _check_budget(client, spec, status, patch, ref)
+    offers = await _check_budget(client, spec, status, patch, ref, template=template)
     try:
         await client.destroy_instance(instance_id)
     except VastAPIError as exc:
@@ -1061,7 +1062,8 @@ async def _restart(
     if client is not None and destroy_id is not None:
         template = await _check_launchable(client, spec, status, ref)
         offers = await _check_budget(
-            client, spec, status, patch, ref, where=where, machine_failed=at_fault
+            client, spec, status, patch, ref,
+            template=template, where=where, machine_failed=at_fault,
         )
         try:
             await client.destroy_instance(destroy_id)

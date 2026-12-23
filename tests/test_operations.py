@@ -73,7 +73,8 @@ class World:
         k8s.add(
             "vastorders", "ord",
             status={"matchingOffers": [
-                {"id": i, "pricePerHour": 0.1 * i, "machineId": i * 10, "hostId": i * 100}
+                {"id": i, "pricePerHour": 0.1 * i, "machineId": i * 10, "hostId": i * 100,
+                 "storageCostPerGBMonth": 0.0}
                 for i in (1, 2, 3)
             ], "cheapestOfferId": 1},
         )

@@ -70,6 +70,7 @@ class OrderPick:
     # Orders written before placement existed).
     machine_id: int | None = None
     host_id: int | None = None
+    storage_cost: float | None = None  # USD per GB and month
 
     @property
     def resolved_marker(self) -> str:
@@ -181,6 +182,7 @@ def _pick(name: str, order: dict[str, Any], entry: dict[str, Any]) -> OrderPick:
         bid_price_per_hour=float(bid) if bid is not None else None,
         machine_id=_opt_int(entry.get("machineId")),
         host_id=_opt_int(entry.get("hostId")),
+        storage_cost=entry.get("storageCostPerGBMonth"),
     )
 
 

@@ -53,6 +53,8 @@ _NO_TEMPLATES = {"success": False, "msg": "No templates found"}
 
 # Offers fetched per search; placement filters them client-side.
 SEARCH_LIMIT = 500
+# The disk that is part of the price of an offer.
+SEARCH_DISK_GB = 5.0
 
 
 class VastAPIError(RuntimeError):
@@ -237,6 +239,8 @@ class Offer:
     host_id: int | None = None
     # Highest CUDA version the host's driver supports; None when not reported.
     cuda_version: float | None = None
+    # USD per GB and month; dph_total holds it for SEARCH_DISK_GB only.
+    storage_cost: float | None = None
 
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> Offer:
@@ -258,6 +262,7 @@ class Offer:
             machine_id=_opt_id(raw.get("machine_id")),
             host_id=_opt_id(raw.get("host_id")),
             cuda_version=float(raw.get("cuda_max_good") or 0.0) or None,
+            storage_cost=None if (cost := raw.get("storage_cost")) is None else float(cost),
         )
 
 
@@ -454,11 +459,6 @@ class VastClient:
                 self._once = self._sdk
         return self._once
 
-    @property
-    def account_key(self) -> str:
-        """Tells the accounts apart in process memory; never log it."""
-        return self._api_key
-
     async def _run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await asyncio.to_thread(fn, *args, **kwargs)
 
@@ -491,6 +491,7 @@ class VastClient:
                 # short page of the cheapest offers in a country can miss the
                 # wanted states entirely.
                 limit=SEARCH_LIMIT,
+                storage=SEARCH_DISK_GB,
             )
         except Exception as exc:
             raise VastAPIError(f"search_offers failed: {api_detail(exc)}") from exc

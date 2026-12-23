@@ -78,6 +78,13 @@ class FakeK8s:
             if kind == plural and (obj["metadata"].get("labels") or {}).get(key) == value
         ]}
 
+    def list_cluster_custom_object(
+        self, *, group: str, version: str, plural: str, **_: Any
+    ) -> dict[str, Any]:
+        return {"items": [
+            copy.deepcopy(obj) for (kind, _), obj in self.objects.items() if kind == plural
+        ]}
+
     def create_namespaced_custom_object(
         self, *, group: str, version: str, namespace: str, plural: str, body: dict[str, Any],
         dry_run: str | None = None, **_: Any,
@@ -117,7 +124,7 @@ class OpenJournal(Journal):
     async def open(self, client: Any) -> None:
         return
 
-    async def begin(self, rental: dict[str, Any]) -> str:
+    async def begin(self, rental: dict[str, Any], cost: Any = None) -> str:
         self.begun.append(rental["offerId"])
         return f"vastop/inst/uid-inst/{len(self.begun)}"
 

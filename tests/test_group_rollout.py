@@ -45,7 +45,8 @@ class Cluster:
         del world.k8s.objects[("vastinstances", "inst")]
         offers = world.k8s.objects[("vastorders", "ord")]["status"]["matchingOffers"]
         for i in range(4, 13):
-            offers.append({"id": i, "pricePerHour": 0.1 * i, "machineId": i * 10, "hostId": i})
+            offers.append({"id": i, "pricePerHour": 0.1 * i, "machineId": i * 10, "hostId": i,
+                           "storageCostPerGBMonth": 0.0})
             world.vast.add_offer({"id": i, "dph_total": 0.1 * i})
         self.seen: dict[str, dict[str, Any]] = {}
         self.min_serving = 99

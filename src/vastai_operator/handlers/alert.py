@@ -250,7 +250,8 @@ async def _recreate(
         problem = ", ".join(sorted(current_problems(instance_status)))
         at_fault = bool(problem) and machine_at_fault(instance_status)
         offers = await check_budget(
-            client, instance_spec, journal, where=where, machine_failed=at_fault
+            client, instance_spec, journal,
+            where=where, machine_failed=at_fault, template=template,
         )
         try:
             await client.destroy_instance(int(old_id))

@@ -320,6 +320,9 @@ spec:
                         type: integer
                       pricePerHour:
                         type: number
+                        description: Price with a disk of 5 GB; a larger disk costs more.
+                      storageCostPerGBMonth:
+                        type: number
                       diskSpace:
                         type: number
                       inetDown:

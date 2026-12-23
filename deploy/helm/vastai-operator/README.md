@@ -129,8 +129,12 @@ once a minute. Cheaper offers of the order that fit are used instead.
   while**, and both count. Without room the serving rental stays and the
   replacement waits. A rental that then reaches its end date is gone. Leave room
   for one more machine (`maxSurge` more in a group).
-- The price of an offer is compared; for an interruptible one that is the bid.
-  Running rentals can cost slightly more, so a limit gives way by 2 %.
+- An offer counts with its price, or the bid for an interruptible one, plus the
+  storage price of the template's disk. A limit gives way by 2 %.
+- After an upgrade the first launch waits for the next search of its order: older
+  results have no storage price.
+- A launch that Vast.ai does not list yet counts against every account limit,
+  because two API keys can belong to one account.
 - Stopped rentals count at their full price: they can resume.
 - If the rentals cannot be listed or one has no price, nothing is launched.
 
