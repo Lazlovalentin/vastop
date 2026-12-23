@@ -9,6 +9,7 @@ from typing import Any, NoReturn
 
 import kopf
 
+from .. import failed_machines
 from ..config import CONFIG
 from ..placement import Placement, place_with_fallback
 from ..resolver import resolve_api_key
@@ -110,6 +111,7 @@ async def _refresh_offers(
     patch: kopf.Patch,
     namespace: str,
     logger: logging.Logger,
+    status: dict[str, Any],
 ) -> None:
     try:
         placement = Placement.from_spec(spec)
@@ -145,7 +147,10 @@ async def _refresh_offers(
         raise kopf.TemporaryError(str(exc), delay=60) from exc
 
     limit = int(spec.get("maxResults", 20))
-    trimmed_placed = outcome.accepted[:limit]
+    # Before the cut, or maxResults could leave only offers on failed machines.
+    failed = failed_machines.recent(status)
+    ranked = sorted(outcome.accepted, key=lambda p: failed.get(p.raw.machine_id, ""))
+    trimmed_placed = ranked[:limit]
     trimmed = [p.raw for p in trimmed_placed]
 
     patch.status["region"] = placement.region
@@ -215,10 +220,11 @@ async def on_create(
     patch: kopf.Patch,
     namespace: str,
     logger: logging.Logger,
+    status: dict[str, Any] | None = None,
     **_: Any,
 ) -> None:
     patch.status["phase"] = "Pending"
-    await _refresh_offers(spec, patch, namespace, logger)
+    await _refresh_offers(spec, patch, namespace, logger, status or {})
 
 
 @kopf.on.update(GROUP, VERSION, PLURAL, field="spec")
@@ -227,9 +233,10 @@ async def on_update(
     patch: kopf.Patch,
     namespace: str,
     logger: logging.Logger,
+    status: dict[str, Any] | None = None,
     **_: Any,
 ) -> None:
-    await _refresh_offers(spec, patch, namespace, logger)
+    await _refresh_offers(spec, patch, namespace, logger, status or {})
 
 
 @kopf.timer(
@@ -253,4 +260,4 @@ async def refresh_timer(
     elapsed = seconds_since(status.get("lastSearchTime"))
     if elapsed is not None and elapsed < refresh - 1:
         return
-    await _refresh_offers(spec, patch, namespace, logger)
+    await _refresh_offers(spec, patch, namespace, logger, status)

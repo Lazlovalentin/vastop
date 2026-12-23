@@ -21,7 +21,7 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
-from .. import launch_timeout, operations, releases
+from .. import failed_machines, launch_timeout, operations, releases, surge
 from ..config import CONFIG
 from ..launcher import LaunchError, launch_instance, was_launched
 from ..problems import (
@@ -30,6 +30,7 @@ from ..problems import (
     RENTAL_EXPIRED,
     current_problems,
     lost_rental,
+    machine_at_fault,
 )
 from ..resolver import resolve_api_key
 from ..timeutils import seconds_since
@@ -215,11 +216,20 @@ async def _recreate(
         logger.info("VastInstance %s has an unsettled launch; not recreating", instance_name)
         return None
 
+    # The launch may leave a group's pin (failed machine): stay off the siblings.
+    # Read before the destroy, so a failed read changes nothing.
+    sibling_offers, sibling_hosts = surge.sibling_occupancy(instance_spec, namespace, ref.name)
+    lost_offer = instance_status.get("offerId")
+    where: dict[str, set[Any]] = {
+        "exclude_offers": sibling_offers,
+        "exclude_hosts": sibling_hosts,
+        "avoid_offers": set() if lost_offer is None else {int(lost_offer)},
+    }
+
     # The old rental may still be running (e.g. WorkerUnhealthy fires while
     # the container is up). Destroy it first so we don't pay for two.
     old_id = instance_status.get("instanceId")
     template = None
-    where: dict[str, set[Any]] = {}
     if old_id:
         client = VastClient(
             api_key=resolve_api_key(instance_spec, namespace), owner_uid=ref.uid
@@ -239,6 +249,9 @@ async def _recreate(
             # It may still be running; launching now would pay for two.
             raise kopf.TemporaryError(f"Destroy before recreate failed: {exc}", delay=60) from exc
         logger.info("Destroyed stale Vast.ai instance %s before recreate", old_id)
+        problem = ", ".join(sorted(current_problems(instance_status)))
+        if problem and machine_at_fault(instance_status):
+            await failed_machines.remember(namespace, instance_status, problem)
 
     try:
         result = await launch_instance(

@@ -9,7 +9,7 @@ from typing import Any
 
 import kopf
 
-from .. import enrollment, launch_timeout, operations, releases, surge
+from .. import enrollment, failed_machines, launch_timeout, operations, releases, surge
 from ..cloudflare import routes
 from ..config import CONFIG
 from ..health import HealthCheckConfig, probe
@@ -20,7 +20,9 @@ from ..problems import (
     OPERATION_BLOCKED,
     RENTAL_EXPIRED,
     WORKER_UNHEALTHY,
+    WRONG_TEMPLATE,
     current_problems,
+    machine_at_fault,
 )
 from ..releases import TemplateUnresolved, launch_request
 from ..resolver import (
@@ -750,7 +752,7 @@ async def _sync_without_launching(
     client = _client_for(spec, ref)
     if status.get("rolloverInstanceId") and not settled:
         await _finish_rollover(
-            spec, status, patch, RolloverConfig.from_spec(spec), client, logger
+            spec, status, patch, RolloverConfig.from_spec(spec), client, ref, logger
         )
     instance_id = status.get("instanceId")
     if not instance_id or patch.status.get("instanceId"):
@@ -855,7 +857,9 @@ async def _rental_gone(
     """The serving rental no longer exists on Vast.ai (expired, reclaimed)."""
     if status.get("rolloverInstanceId"):
         # A replacement is on its way: promote it instead of restarting.
-        await _finish_rollover(spec, status, patch, RolloverConfig.from_spec(spec), client, logger)
+        await _finish_rollover(
+            spec, status, patch, RolloverConfig.from_spec(spec), client, ref, logger
+        )
         return
     _set_phase(status, patch, "Failed")
     patch.status["message"] = f"Instance {status['instanceId']} not found on Vast.ai"
@@ -877,6 +881,7 @@ def _mirror_state(
     patch.status["publicIp"] = state.public_ip
     patch.status["sshPort"] = state.ssh_port
     patch.status["actualCostPerHour"] = state.dph_total
+    patch.status["interruptible"] = state.is_bid
     patch.status["message"] = (
         f"Container failed to start: {start_failure}"
         if start_failure
@@ -904,7 +909,7 @@ def _mirror_state(
 
 def _start_failure(state: InstanceState, binding: dict[str, Any] | None) -> str | None:
     if operations.wrong_template(binding, state.template_hash):
-        return f"the rental runs template {state.template_hash}, not the requested version"
+        return f"{WRONG_TEMPLATE} {state.template_hash}, not the requested version"
     return state.start_failure
 
 
@@ -994,6 +999,7 @@ async def _restart(
             return
 
     logger.warning("Restarting VastInstance: %s", reason)
+    at_fault = machine_at_fault({**status, **patch.status})
     template = None
     if client is not None and destroy_id is not None:
         template = await _check_launchable(client, spec, status, ref)
@@ -1010,6 +1016,8 @@ async def _restart(
     patch.status["restartCount"] = int(status.get("restartCount") or 0) + 1
     patch.status["lastRestartTime"] = dt.datetime.now(dt.UTC).isoformat()
     patch.status["lastRestartReason"] = reason
+    if at_fault:
+        await failed_machines.remember(ref.namespace, status, reason)
     # The machine that just failed us is not a good place for the next rental.
     await _launch_and_patch(
         spec, status, patch, ref, logger,
@@ -1040,7 +1048,7 @@ async def _relaunch_if_pending(
         await _finish_rollover(
             spec, status, patch,
             RolloverConfig.from_spec(spec) or RolloverConfig(),
-            _client_for(spec, ref), logger,
+            _client_for(spec, ref), ref, logger,
         )
         return
 
@@ -1143,7 +1151,7 @@ async def _maybe_rollover(
     # Finish any in-flight replacement — a blue-green one runs even when
     # pre-expiry rollover is disabled.
     if status.get("rolloverInstanceId"):
-        await _finish_rollover(spec, status, patch, cfg, client, logger)
+        await _finish_rollover(spec, status, patch, cfg, client, ref, logger)
         return
 
     if cfg is None:
@@ -1199,13 +1207,16 @@ async def _drop_failed_replacement(
     status: dict[str, Any],
     patch: kopf.Patch,
     client: VastClient,
-    new_id: int,
+    ref: Ref,
+    state: InstanceState,
     reason: str,
     failure: str,
     logger: logging.Logger,
 ) -> None:
     """Destroy a replacement that will never start; the next tick tries another offer."""
+    new_id = state.id
     await _destroy_or_retry(client, new_id)
+    await _remember_replacement(status, ref, state, failure)
     failed = [int(o) for o in status.get("replacementFailedOffers") or []]
     if status.get("rolloverOfferId") is not None:
         failed.append(int(status["rolloverOfferId"]))
@@ -1221,6 +1232,20 @@ async def _drop_failed_replacement(
         return
     patch.status["replacementFailedOffers"] = failed
     patch.status["message"] = f"Replacement {new_id} failed to start ({failure}); retrying"
+
+
+async def _remember_replacement(
+    status: dict[str, Any], ref: Ref, state: InstanceState, failure: str
+) -> None:
+    seen = {
+        "phase": _phase_from_status(state.status),
+        "interruptible": state.is_bid,
+        "message": failure,
+    }
+    if machine_at_fault(seen):
+        await failed_machines.remember(
+            ref.namespace, status, f"replacement: {failure}", replacement=True
+        )
 
 
 async def _replacement_ready(
@@ -1256,6 +1281,7 @@ async def _finish_rollover(
     patch: kopf.Patch,
     cfg: RolloverConfig | None,
     client: VastClient,
+    ref: Ref,
     logger: logging.Logger,
 ) -> None:
     """Promote the replacement once it's ready; destroy the old rental.
@@ -1275,7 +1301,7 @@ async def _finish_rollover(
         return
     failure = _start_failure(new_state, status.get("rolloverTemplateBinding"))
     if failure:
-        await _drop_failed_replacement(status, patch, client, new_id, reason, failure, logger)
+        await _drop_failed_replacement(status, patch, client, ref, new_state, reason, failure, logger)
         return
 
     require_healthy = _requires_healthy(status, cfg)
@@ -1290,7 +1316,7 @@ async def _finish_rollover(
     old_state = await client.get_instance(old_id) if old_id is not None else None
 
     if not ready and old_state is not None:
-        await _abort_if_timed_out(spec, status, patch, client, new_id, reason, logger)
+        await _abort_if_timed_out(spec, status, patch, client, ref, new_state, reason, logger)
         return  # old still alive; keep waiting for the replacement
 
     if old_state is not None and old_id is not None:
@@ -1320,7 +1346,8 @@ async def _abort_if_timed_out(
     status: dict[str, Any],
     patch: kopf.Patch,
     client: VastClient,
-    new_id: int,
+    ref: Ref,
+    state: InstanceState,
     reason: str,
     logger: logging.Logger,
 ) -> None:
@@ -1331,15 +1358,16 @@ async def _abort_if_timed_out(
         return
     if reason != REASON_BLUE_GREEN:
         await _drop_failed_replacement(
-            status, patch, client, new_id, reason, f"not ready within {timeout}s", logger
+            status, patch, client, ref, state, reason, f"not ready within {timeout}s", logger
         )
         return
-    old_id = status.get("instanceId")
+    new_id, old_id = state.id, status.get("instanceId")
     logger.warning(
         "Blue-green replacement %s not ready after %.0fs; aborting, keeping %s",
         new_id, elapsed, old_id,
     )
     await _destroy_or_retry(client, new_id)
+    await _remember_replacement(status, ref, state, f"not ready within {timeout}s")
     patch.status["blueGreenFailedTemplate"] = _replacement_marker(status)
     patch.status["message"] = (
         f"Blue-green update aborted: replacement {new_id} not healthy "

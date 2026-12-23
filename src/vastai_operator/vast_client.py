@@ -286,6 +286,8 @@ class InstanceState:
     # What Vast.ai wants the instance to be. "stopped" while the container is
     # still loading means the host gave up on starting it.
     intended_status: str | None = None
+    # A bid: Vast.ai pauses it (stopped) when somebody bids more.
+    is_bid: bool = False
     label: str | None = None
     template_hash: str | None = None
     # What the rental was started with, as Vast.ai reports it.
@@ -338,6 +340,7 @@ class InstanceState:
             end_date=float(raw["end_date"]) if raw.get("end_date") else None,
             container_error=_container_error(raw),
             intended_status=str(raw["intended_status"]) if raw.get("intended_status") else None,
+            is_bid=bool(raw.get("is_bid")),
             label=str(raw["label"]) if raw.get("label") else None,
             template_hash=raw.get("template_hash_id") or None,
             image=raw.get("image_uuid") or None,

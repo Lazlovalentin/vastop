@@ -22,7 +22,15 @@ from kubernetes.client import ApiException
 from tests.fake_k8s import FakeK8s
 from tests.fakevast.server import FakeVast, serve
 from tests.test_wire_fakevast import _sdk_with_url
-from vastai_operator import labels, leadership, operations, resolver, surge, vast_client
+from vastai_operator import (
+    failed_machines,
+    labels,
+    leadership,
+    operations,
+    resolver,
+    surge,
+    vast_client,
+)
 from vastai_operator.handlers import alert, group, instance
 from vastai_operator.health import HealthCheckConfig
 from vastai_operator.leadership import NotLeaderError
@@ -127,7 +135,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     monkeypatch.setattr(vast_client, "VastAI", _sdk_with_url(server.server_address[1]))
     monkeypatch.setattr(vast_client, "_inventory", {})
     monkeypatch.setenv("VAST_API_KEY", "k")
-    for module in (operations, resolver, alert):
+    for module in (operations, resolver, alert, failed_machines):
         monkeypatch.setattr(module, "_custom", lambda: k8s)
     # No shared inventory cache: every tick sees the account as it is.
     monkeypatch.setattr(

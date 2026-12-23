@@ -18,7 +18,9 @@ from typing import Any
 import kopf
 from kubernetes import client as k8s_client
 
+from . import failed_machines
 from .config import CONFIG
+from .placement import without_excluded
 from .template_policy import TemplatePolicy
 
 logger = logging.getLogger(__name__)
@@ -205,12 +207,14 @@ def fetch_order_candidates(
     ``exclude`` drops offers this instance already rents: the Order status is
     refreshed on a timer, so it can still list the machine the serving rental
     took, and a replacement must not ask for it again. ``avoid`` only moves
-    offers to the back (the machine that just failed is the last resort).
+    offers to the back (the machine that just failed is the last resort), and
+    offers on a machine the Order remembers as failed go behind those.
     ``exclude_hosts`` drops offers on a machine/host a sibling replica uses,
     as ``("hostId", 7)`` / ``("machineId", 70)`` pairs.
 
     A pin that is excluded or avoided is the offer this instance rents (a
-    replacement) or just left (a restart): the whole pool is used instead.
+    replacement) or just left (a restart): the whole pool is used instead, as
+    it is when the pinned offer is on a machine remembered as failed.
     """
     order = _read_order(namespace, name)
     published = order.get("status") or {}
@@ -222,7 +226,7 @@ def fetch_order_candidates(
             f"VastOrder {namespace}/{name} is interruptible but has no bid price", delay=60
         )
     offers = [
-        o for o in _published_offers(published)
+        o for o in without_excluded(_published_offers(published), order.get("spec") or {})
         if not _on_excluded_host(o, exclude_hosts)
     ]
     if offer_id is not None and int(offer_id) not in {*exclude, *avoid}:
@@ -232,12 +236,13 @@ def fetch_order_candidates(
                 f"VastOrder {namespace}/{name} offer {offer_id} no longer available",
                 delay=60,
             )
-        return [_pick(name, order, match)]
+        if match.get("machineId") not in failed_machines.recent(published):
+            return [_pick(name, order, match)]
 
-    # Stable sort on "avoid" only: the Order already published its offers
+    # Only failed and avoided offers move: the Order already published its offers
     # best-first (preferred subdivision, then price). Re-sorting by price
     # here would undo the placement preference.
-    ranked = sorted(offers, key=lambda o: int(o["id"]) in avoid)
+    ranked = failed_machines.rank(offers, published, avoid)
     picks = [_pick(name, order, o) for o in ranked if int(o["id"]) not in exclude]
     if not picks:
         raise kopf.TemporaryError(

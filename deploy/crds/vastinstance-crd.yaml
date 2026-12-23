@@ -298,6 +298,9 @@ spec:
                   type: string
                 sshPort:
                   type: integer
+                interruptible:
+                  type: boolean
+                  description: Whether the rental is a bid that Vast.ai pauses when it is outbid.
                 actualCostPerHour:
                   type: number
                 offerId:
