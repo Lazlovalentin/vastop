@@ -156,6 +156,7 @@ class OfferFilters:
     gpu_names: tuple[str, ...] = ()
     num_gpus: int = 1
     min_gpu_ram_gb: float | None = None
+    min_cuda_version: float | None = None
     min_cpu_cores: int | None = None
     min_ram_gb: float | None = None
     min_disk_gb: float = 32
@@ -189,6 +190,8 @@ class OfferFilters:
             parts.append(f"gpu_name in [{','.join(self.gpu_names)}]")
         if self.min_gpu_ram_gb is not None:
             parts.append(f"gpu_ram>={self.min_gpu_ram_gb}")
+        if self.min_cuda_version is not None:
+            parts.append(f"cuda_vers>={self.min_cuda_version}")
         if self.min_cpu_cores is not None:
             parts.append(f"cpu_cores>={self.min_cpu_cores}")
         if self.min_ram_gb is not None:
@@ -231,6 +234,8 @@ class Offer:
     reliability: float = 0.0
     machine_id: int | None = None
     host_id: int | None = None
+    # Highest CUDA version the host's driver supports; None when not reported.
+    cuda_version: float | None = None
 
     @classmethod
     def from_api(cls, raw: dict[str, Any]) -> Offer:
@@ -251,6 +256,7 @@ class Offer:
             reliability=float(raw.get("reliability2") or raw.get("reliability") or 0.0),
             machine_id=_opt_id(raw.get("machine_id")),
             host_id=_opt_id(raw.get("host_id")),
+            cuda_version=float(raw.get("cuda_max_good") or 0.0) or None,
         )
 
 

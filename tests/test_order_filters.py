@@ -48,6 +48,7 @@ def test_to_query_single_gpu_and_bounds() -> None:
         gpu_names=("RTX_4090",),
         num_gpus=2,
         min_gpu_ram_gb=24,
+        min_cuda_version=12.8,
         min_cpu_cores=8,
         min_ram_gb=32,
         min_disk_gb=64,
@@ -60,6 +61,7 @@ def test_to_query_single_gpu_and_bounds() -> None:
     assert "gpu_name=RTX_4090" in q
     assert "num_gpus=2" in q
     assert "gpu_ram>=24" in q
+    assert "cuda_vers>=12.8" in q
     assert "cpu_cores>=8" in q
     assert "cpu_ram>=32" in q
     assert "disk_space>=64" in q
@@ -69,6 +71,15 @@ def test_to_query_single_gpu_and_bounds() -> None:
     assert "dph_total>=0.05" in q
     assert "dph_total<=0.6" in q
     assert "verified=true" in q
+
+
+def test_to_query_without_a_cuda_minimum_does_not_filter() -> None:
+    assert "cuda" not in OfferFilters().to_query()
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(12.8, 12.8), (0, None), (None, None)])
+def test_offer_cuda_version(raw: float | None, expected: float | None) -> None:
+    assert Offer.from_api({"id": 1, "cuda_max_good": raw}).cuda_version == expected
 
 
 def test_to_query_multi_gpu_uses_in_operator() -> None:
@@ -102,7 +113,8 @@ def test_filters_from_nested_spec() -> None:
 
     f = _filters_from_spec(
         {
-            "gpu": {"names": ["RTX_4090", "RTX_5090"], "count": 2, "minVramGB": 24},
+            "gpu": {"names": ["RTX_4090", "RTX_5090"], "count": 2, "minVramGB": 24,
+                    "minCudaVersion": 12.8},
             "machine": {
                 "minCpuCores": 16,
                 "minRamGB": 64,
@@ -120,6 +132,7 @@ def test_filters_from_nested_spec() -> None:
     assert f.gpu_names == ("RTX_4090", "RTX_5090")
     assert f.num_gpus == 2
     assert f.min_gpu_ram_gb == 24
+    assert f.min_cuda_version == 12.8
     assert f.min_cpu_cores == 16
     assert f.min_ram_gb == 64
     assert f.min_disk_gb == 100

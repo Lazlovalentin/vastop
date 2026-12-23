@@ -1,6 +1,6 @@
 # Geo-pinned order: only US/Canada hosts, skip suspiciously cheap offers, and
 # demand a fast CPU on a reliable host. Exercises location.countries,
-# price.minPerHour, machine.minCpuGhz and machine.minReliability.
+# price.minPerHour, gpu.minCudaVersion, machine.minCpuGhz and machine.minReliability.
 apiVersion: vast.ai/v1alpha1
 kind: VastOrder
 metadata:
@@ -11,6 +11,7 @@ spec:
     names: [A100_SXM4, A100_PCIE]
     count: 1
     minVramGB: 40
+    minCudaVersion: 12.4    # the CUDA version of the image
   machine:
     minCpuCores: 16
     minRamGB: 64

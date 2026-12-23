@@ -7,6 +7,12 @@ Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade
 
 ## Unreleased
 
+### Added
+
+- `spec.gpu.minCudaVersion` of a VastOrder leaves out hosts whose driver does not
+  support that CUDA version, and `status.matchingOffers[].cudaVersion` shows what
+  an offer supports. Apply the CRDs first.
+
 ### Changed
 
 - An interruptible VastOrder without `rental.bidPricePerHour` and

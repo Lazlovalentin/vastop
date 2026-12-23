@@ -9,6 +9,7 @@ create sends when the answer is slow.
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 from collections.abc import Iterator
 from typing import Any
@@ -337,13 +338,34 @@ async def test_every_order_filter_is_known_to_the_sdk(fake: FakeVast) -> None:
         gpu_names=("RTX_4090", "RTX_5090"), min_gpu_ram_gb=24, min_cpu_cores=8, min_ram_gb=32,
         min_download_mbps=None, min_upload_mbps=10, min_cpu_ghz=2.5, min_reliability=0.9,
         countries=("US", "CA"), min_price_per_hour=0.01, max_price_per_hour=1,
-        rental_type="interruptible",
+        rental_type="interruptible", min_cuda_version=12.8,
     ))
     sent = next(c["body"] for c in fake.calls if "bundles" in c["path"] or "search" in c["path"])
     assert sent["cpu_ghz"] == {"gte": "2.5"}
+    assert sent["cuda_max_good"] == {"gte": "12.8"}
     assert sent["cpu_ram"] == {"gte": 32000.0}
     assert "inet_down" not in sent
     assert sent["type"] == "bid"
+
+
+async def test_order_skips_hosts_with_an_old_driver(
+    fake: FakeVast, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from vastai_operator.handlers import order
+
+    monkeypatch.setenv("VAST_API_KEY", "k")
+    fake.offers.clear()
+    fake.add_offer({"id": 71, "dph_total": 0.1, "cuda_max_good": 12.4})
+    fake.add_offer({"id": 72, "dph_total": 0.2, "cuda_max_good": 12.8})
+    patch = SimpleNamespace(status={})
+    await order.on_create(
+        spec={"gpu": {"names": ["RTX_4090"], "minCudaVersion": 12.8}}, name="o",
+        namespace="default", patch=patch, logger=logging.getLogger("test"),
+    )
+    assert [o["id"] for o in patch.status["matchingOffers"]] == [72]
+    assert patch.status["matchingOffers"][0]["cudaVersion"] == 12.8
 
 
 async def test_create_without_an_image_leaves_it_to_the_template(fake: FakeVast) -> None:

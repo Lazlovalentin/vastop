@@ -223,7 +223,7 @@ required before changing behavior:
      `_effective_bid` = `rental.bidPricePerHour` else `price.maxPerHour`.
    - Status fields: `phase` (Pending/Ready/NoMatch/Failed), `matchCount`,
      `matchingOffers[]` (now incl. `minBid`, `inetUp`, `cpuCores`, `ramGB`,
-     `vramGB`, `geolocation`), `cheapestOfferId`, `cheapestPricePerHour`,
+     `vramGB`, `cudaVersion`, `geolocation`), `cheapestOfferId`, `cheapestPricePerHour`,
      `lastSearchTime`, `rentalTypeInUse`, `fellBackToOnDemand`,
      `effectiveBidPerHour`.
 

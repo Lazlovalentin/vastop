@@ -47,6 +47,14 @@ spec:
                     minVramGB:
                       type: number
                       description: Minimum per-GPU VRAM in GB.
+                    minCudaVersion:
+                      type: number
+                      exclusiveMinimum: true
+                      minimum: 0
+                      description: |
+                        Lowest CUDA version the host's driver must support,
+                        e.g. 12.8. Set it to the CUDA version of the image:
+                        an older driver cannot run it.
                 machine:
                   type: object
                   description: Minimum host machine parameters.
@@ -293,6 +301,9 @@ spec:
                         type: number
                       vramGB:
                         type: number
+                      cudaVersion:
+                        type: number
+                        description: Highest CUDA version the host's driver supports.
                       geolocation:
                         type: string
                       country:

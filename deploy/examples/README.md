@@ -23,7 +23,7 @@ Numbered manifests demonstrating each CRD and common usage patterns.
 | `18-instance-rollover.yaml` | Graceful pre-expiry rollover — launch + health-gate replacement before the rental ends. |
 | `19-template-healthcheck-ports.yaml` | Template that EXPOSEs a port (`spec.ports`) so health probing maps an external port. |
 | `20-template-private-registry.yaml` | Private-registry pull via `imageLogin` + `private: true`. |
-| `21-order-geo-pinned.yaml` | US/CA-only order with `location.countries`, `price.minPerHour`, `minCpuGhz`, `minReliability`. |
+| `21-order-geo-pinned.yaml` | US/CA-only order with `location.countries`, `price.minPerHour`, `minCudaVersion`, `minCpuGhz`, `minReliability`. |
 | `22-order-legacy-flat.yaml` | Legacy flat-field order (backward-compat; nested form preferred). |
 | `23-instance-env-overrides.yaml` | Per-instance `envOverrides` on top of a shared Template's env. |
 | `24-envvar-inline.yaml` | Account-level Vast.ai env var (`VastEnvVar`) with an inline value. |

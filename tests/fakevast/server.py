@@ -119,6 +119,7 @@ class FakeVast:
                 "gpu_name": "RTX 4090",
                 "num_gpus": 1,
                 "gpu_ram": 24000,
+                "cuda_max_good": 13.0,
                 "cpu_ram": 64000,
                 "cpu_cores_effective": 16,
                 "disk_space": 200,
