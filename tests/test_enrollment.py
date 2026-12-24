@@ -232,14 +232,17 @@ def test_configuration_is_checked(monkeypatch: pytest.MonkeyPatch) -> None:
     assert OperatorConfig(enrollment_url=URL, release_policy=policy).enrollment_url == URL
     for bad in (
         {"release_policy": policy}, {"enrollment_url": "http://enroll.example.com"},
-        {"enrollment_url": "https://a b"}, {"enrollment_ttl_seconds": 60},
+        {"enrollment_url": "https://a b"}, {"connector_url": "http://broker.example.com"},
+        {"enrollment_ttl_seconds": 60},
         {"enrollment_ttl_seconds": 90000}, {"enrollment_ttl_seconds": float("nan")},
     ):
         with pytest.raises(ValueError):
             OperatorConfig(**bad)
     monkeypatch.setenv("VAST_ENROLLMENT_URL", URL)
     monkeypatch.setenv("VAST_ENROLLMENT_TRUST_DOMAIN", "gpu.example.com")
+    monkeypatch.setenv("VAST_CONNECTOR_URL", "https://broker.example.com")
     config = OperatorConfig.from_env()
+    assert config.connector_url == "https://broker.example.com"
     assert (config.enrollment_url, config.enrollment_trust_domain) == (URL, "gpu.example.com")
 
 

@@ -103,6 +103,20 @@ def _csr_digest(csr: x509.CertificateSigningRequest) -> str:
     return hashlib.sha256(csr.public_bytes(Encoding.DER)).hexdigest()
 
 
+def certificate_digest(der: bytes) -> str:
+    """How the record of a launch names a certificate."""
+    return hashlib.sha256(der).hexdigest()
+
+
+def is_latest_certificate(record: dict[str, Any], digest: str) -> bool:
+    """The latest certificate, or the one before it: the worker may not have got the answer."""
+    status = record.get("status") or {}
+    return digest in (
+        (status.get("certificate") or {}).get("sha256"),
+        (status.get("request") or {}).get("credential"),
+    )
+
+
 class Enrollment:
     """The rules, without HTTP. ``api`` is a CustomObjectsApi."""
 
@@ -124,7 +138,7 @@ class Enrollment:
 
     def renew(self, launch_id: str, certificate: bytes, csr: str) -> str:
         """``certificate`` is the DER of the client certificate that TLS verified."""
-        credential = hashlib.sha256(certificate).hexdigest()
+        credential = certificate_digest(certificate)
         old_key = x509.load_der_x509_certificate(certificate).public_key()
         return self._issue(
             lambda: self._certificate_record(launch_id, credential), credential, csr, old_key
@@ -155,12 +169,7 @@ class Enrollment:
     def _certificate_record(self, launch_id: str, credential: str) -> dict[str, Any]:
         """The latest certificate, or the one before it whose renewal is under way."""
         record = self._read(launch_id)
-        status = (record or {}).get("status") or {}
-        known = (
-            (status.get("certificate") or {}).get("sha256"),
-            (status.get("request") or {}).get("credential"),
-        )
-        if record is None or credential not in known:
+        if record is None or not is_latest_certificate(record, credential):
             raise Answer(401, "not the latest certificate of this launch")
         return self._usable(record)
 
@@ -319,7 +328,7 @@ class Enrollment:
         """Before the certificate leaves: this write fails if it was revoked."""
         issued = {
             "identity": claim.identity,
-            "sha256": hashlib.sha256(certificate.public_bytes(Encoding.DER)).hexdigest(),
+            "sha256": certificate_digest(certificate.public_bytes(Encoding.DER)),
             "notAfter": certificate.not_valid_after_utc.isoformat(),
         }
         if (claim.record.get("status") or {}).get("certificate") == issued:
@@ -386,11 +395,14 @@ class _Tls:
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], service: Enrollment, files: Files) -> None:
+    def __init__(
+        self, address: tuple[str, int], service: Any, files: Files,
+        handler: type[Handler] | None = None,
+    ) -> None:
         self.service = service
         self._tls = _Tls(files)
         self._free = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        super().__init__(address, _Handler)
+        super().__init__(address, handler or EnrollmentHandler)
 
     def get_request(self) -> tuple[socket.socket, Any]:
         connection, address = super().get_request()
@@ -427,20 +439,28 @@ def _abort(connection: socket.socket) -> None:
         logger.debug("Connection was already closed: %s", exc)
 
 
-class _Handler(BaseHTTPRequestHandler):
+class Handler(BaseHTTPRequestHandler):
+    """POST calls with a JSON object each way. The token broker uses it as well."""
+
     server: Server
     timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:
         """Requests are not logged: a client controls every part of them."""
 
+    def calls(self) -> dict[str, Callable[[dict[str, Any]], dict[str, str]]]:
+        raise NotImplementedError
+
+    def peer_certificate(self) -> bytes:
+        """DER of the client certificate that TLS verified, empty without one."""
+        connection: Any = self.connection
+        return connection.getpeercert(binary_form=True) or b""
+
     def do_GET(self) -> None:
         self._send(*((200, {"status": "ok"}) if self.path == "/healthz" else _NOT_FOUND))
 
     def do_POST(self) -> None:
-        call = {
-            "/v1/identity": self._identity, "/v1/enroll": self._enroll, "/v1/renew": self._renew,
-        }.get(self.path)
+        call = self.calls().get(self.path)
         if call is None:
             self._send(*_NOT_FOUND)
             return
@@ -454,22 +474,6 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             logger.error("Request failed: %s", type(exc).__name__)
             self._send(503, {"message": "try again later"}, 15)
-
-    def _identity(self, body: dict[str, str]) -> dict[str, str]:
-        launch_id, token = _strings(body, "launchId", "token")
-        return {"identity": self.server.service.identity(launch_id, token)}
-
-    def _enroll(self, body: dict[str, str]) -> dict[str, str]:
-        launch_id, token, csr = _strings(body, "launchId", "token", "csr")
-        return {"certificate": self.server.service.enroll(launch_id, token, csr)}
-
-    def _renew(self, body: dict[str, str]) -> dict[str, str]:
-        launch_id, csr = _strings(body, "launchId", "csr")
-        connection: Any = self.connection
-        certificate = connection.getpeercert(binary_form=True)
-        if not certificate:
-            raise Answer(401, "a renewal needs the current client certificate")
-        return {"certificate": self.server.service.renew(launch_id, certificate, csr)}
 
     def _body(self) -> dict[str, Any]:
         length = self.headers.get("Content-Length") or ""
@@ -498,12 +502,34 @@ class _Handler(BaseHTTPRequestHandler):
 _NOT_FOUND = (404, {"message": "not found"})
 
 
-def _strings(body: dict[str, Any], *names: str) -> list[str]:
+def strings(body: dict[str, Any], *names: str) -> list[str]:
     values = [body.get(name) for name in names]
     found = [value for value in values if isinstance(value, str) and value.isascii()]
     if len(found) != len(names):
         raise Answer(400, f"needs the strings {', '.join(names)}")
     return found
+
+
+class EnrollmentHandler(Handler):
+    def calls(self) -> dict[str, Callable[[dict[str, Any]], dict[str, str]]]:
+        return {
+            "/v1/identity": self._identity, "/v1/enroll": self._enroll, "/v1/renew": self._renew,
+        }
+
+    def _identity(self, body: dict[str, str]) -> dict[str, str]:
+        launch_id, token = strings(body, "launchId", "token")
+        return {"identity": self.server.service.identity(launch_id, token)}
+
+    def _enroll(self, body: dict[str, str]) -> dict[str, str]:
+        launch_id, token, csr = strings(body, "launchId", "token", "csr")
+        return {"certificate": self.server.service.enroll(launch_id, token, csr)}
+
+    def _renew(self, body: dict[str, str]) -> dict[str, str]:
+        launch_id, csr = strings(body, "launchId", "csr")
+        certificate = self.peer_certificate()
+        if not certificate:
+            raise Answer(401, "a renewal needs the current client certificate")
+        return {"certificate": self.server.service.renew(launch_id, certificate, csr)}
 
 
 def main(files: Files | None = None, port: int = PORT) -> None:

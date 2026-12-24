@@ -5,6 +5,15 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## Unreleased
+
+### Added
+
+- A rental can get the connector token of its Cloudflare Tunnel against its worker
+  certificate, off by default (chart value `cloudflare.broker`). The broker is a
+  Deployment of its own with its own ServiceAccount and Cloudflare token; every
+  token given out is recorded as a VastConnectorLaunch. Apply the CRDs first.
+
 ## 0.11.0
 
 Apply the CRDs before the upgrade: Helm does not update them, and the API server

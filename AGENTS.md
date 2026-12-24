@@ -404,6 +404,14 @@ required before changing behavior:
     every VastTunnel against its VastEnrollment before it calls Cloudflare.
     `api.py` returns only whitelisted fields, because a create answers with the
     tunnel secret. The chart installs it; there are no raw manifests for it.
+    `broker.py` is a third process (`python -m vastai_operator.cloudflare.broker`,
+    own ServiceAccount and Cloudflare token): it gives a rental its connector
+    token over mTLS. It uses the HTTPS server of `enrollment_service.py`, writes
+    only create-only `VastConnectorLaunch` objects, and spends a launch id after
+    Cloudflare answered and before the token is sent. Keep that order.
+    Do not trust the status of a VastTunnel: it lives in the namespace of the
+    workload, so the broker compares the name of the tunnel at Cloudflare with the
+    route in the VastEnrollment. Only the latest certificate of a worker counts.
 
 5p. **`launch_timeout.py`** — `verdict` decides on freshly read Vast.ai state
     whether a rental is late and stores `status.launchTimedOut`; `problems.py`
@@ -592,6 +600,10 @@ and is set directly by the handler.
   and `tests/e2e_kind/test_c01_tunnels.py`; its error codes were compared with the
   real API. `tests/test_real_cloudflare.py` runs the controller against
   the real one and needs a token, see its head.
+- `tests/test_broker.py` calls the broker over real mTLS; its autouse fixture
+  looks for the marker token in logs, output and objects after every test.
+  `tests/e2e_kind/test_c02_broker.py` needs the cluster of
+  `test_p02_enrollment.py`.
 - `tests/e2e_kind/test_p02_enrollment.py` issues, renews and revokes worker
   certificates with a real cert-manager. It is skipped unless the cluster has the
   `gpu-worker` issuer and its CertificateRequestPolicy.
@@ -643,6 +655,9 @@ and is set directly by the handler.
 - **A create at Cloudflare is never just repeated.** `createRequestedAt` is stored
   before the call; without an answer the tunnel is looked up by name and the next
   create waits `SETTLE_SECONDS`. Cleanup waits the same time.
+- **The connector token must not reach a log, a status, an Event or an exception
+  text.** It is a `ConnectorToken`, whose repr hides it, until the broker answers;
+  `CloudflareApi` reports a failure by status and code only.
 - **Never delete a Cloudflare resource because it looks unused.** Orphans are only
   reported: another cluster may use the same account.
 - **`EnrollmentError` is a `kopf.TemporaryError`, not a `VastAPIError`.** It is

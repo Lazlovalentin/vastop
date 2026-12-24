@@ -1,0 +1,183 @@
+{{- with .Values.cloudflare.broker }}
+{{- if .enabled }}
+{{- $name := printf "%s-broker" (include "vastai-operator.fullname" $ | trunc 52 | trimSuffix "-") }}
+{{- $namespace := $.Values.enrollment.namespace }}
+{{- if not $.Values.cloudflare.enabled }}
+{{- fail "cloudflare.broker needs cloudflare.enabled: it hands out the tokens of those tunnels" }}
+{{- end }}
+{{- range $key := list "url" "existingSecret" "tlsSecretName" }}
+{{- if not (index $.Values.cloudflare.broker $key) }}
+{{- fail (printf "cloudflare.broker.%s is required" $key) }}
+{{- end }}
+{{- end }}
+{{- if eq .existingSecret $.Values.cloudflare.existingSecret }}
+{{- fail "cloudflare.broker.existingSecret must be a token of its own: the one of cloudflare.existingSecret can change DNS" }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+---
+{{- if $.Values.rbac.create }}
+# It cannot change or delete a launch, so a spent launch ID stays spent.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [vast.ai]
+    resources: [vastenrollments]
+    verbs: [get]
+  - apiGroups: [vast.ai]
+    resources: [vastconnectorlaunches]
+    verbs: [create, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+---
+# A VastTunnel is in the namespace of its VastInstance, hence cluster scope.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [vast.ai]
+    resources: [vasttunnels]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+  {{- with .service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .service.type }}
+  selector:
+    app.kubernetes.io/name: vastai-broker
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "vastai-operator.labels" $ | nindent 4 }}
+spec:
+  replicas: {{ .replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vastai-broker
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vastai-broker
+        app.kubernetes.io/instance: {{ $.Release.Name }}
+    spec:
+      serviceAccountName: {{ $name }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: vastai-broker
+              app.kubernetes.io/instance: {{ $.Release.Name }}
+      containers:
+        - name: broker
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command: [python, -m, vastai_operator.cloudflare.broker]
+          args: []
+          ports:
+            - name: https
+              containerPort: 8443
+          env:
+            - name: VAST_ENROLLMENT_NAMESPACE
+              value: {{ $namespace | quote }}
+            - name: VAST_ENROLLMENT_TRUST_DOMAIN
+              value: {{ $.Values.enrollment.trustDomain | quote }}
+            - name: CLOUDFLARE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret }}
+                  key: {{ .key }}
+            {{- with .extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          readinessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+          livenessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: tls, mountPath: /etc/broker/tls, readOnly: true}
+            - {name: trust, mountPath: /etc/broker/trust, readOnly: true}
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ .tlsSecretName }}
+        - name: trust
+          configMap:
+            name: {{ $.Values.enrollment.trustConfigMapName }}
+{{- end }}
+{{- end }}

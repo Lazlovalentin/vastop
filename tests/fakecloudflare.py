@@ -8,10 +8,12 @@ answers with secrets. ``python fakecloudflare.py 8080`` runs it in a pod; there
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sys
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -24,6 +26,13 @@ CREATED = "2026-01-01T00:00:00Z"
 Answer = tuple[int, Any]
 
 
+def connector_token(tunnel_id: str, secret: str = SECRET) -> str:
+    """Synthetic, in the form that cloudflared reads."""
+    encoded = base64.b64encode(secret.encode()).decode()
+    fields = {"a": "a" * 32, "t": tunnel_id, "s": encoded}
+    return base64.b64encode(json.dumps(fields).encode()).decode()
+
+
 class FakeCloudflare:
     def __init__(self) -> None:
         self.lock = threading.RLock()
@@ -32,7 +41,8 @@ class FakeCloudflare:
         self.records: dict[str, dict[str, Any]] = {}
         self.calls: list[str] = []
         # Each: method, path (regex), times, and either "status" (+ "headers"),
-        # answered instead of doing it, or "lost": done, but never answered.
+        # answered instead of doing it, or "lost": done, but never answered, or
+        # "delay": done, and answered after so many seconds.
         self.faults: list[dict[str, Any]] = []
 
     # ---------- what a test does ----------
@@ -71,11 +81,14 @@ class FakeCloudflare:
             ), None)
             if fault:
                 fault["times"] -= 1
-                if not fault.get("lost"):
+                if "status" in fault:
                     # Real answers can repeat what was sent; so does this one.
-                    return fault["status"], _error(10000, f"{SECRET} {body}")
+                    told = connector_token(path.split("/")[-2]) if "/token" in path else body
+                    return fault["status"], _error(10000, f"{SECRET} {told}")
             result = self._route(method, path.strip("/").split("/"), query, body or {})
-            return None if fault else result
+        fault = fault or {}
+        time.sleep(fault.get("delay", 0))
+        return None if fault.get("lost") else result
 
     def _route(self, method: str, parts: list[str], query: dict[str, str], body: Any) -> Answer:
         if parts[0] == "accounts" and parts[2] == "cfd_tunnel":
@@ -113,6 +126,8 @@ class FakeCloudflare:
                 ]
             rules = self.ingress.get(tunnel["id"])
             return 200, _ok({"config": {"ingress": rules} if rules else None, "version": 1})
+        if rest == ["token"]:
+            return 200, _ok(tunnel.get("token") or connector_token(tunnel["id"]))
         if rest == ["connections"]:
             if not tunnel.get("reconnects"):
                 tunnel["status"] = "down"
