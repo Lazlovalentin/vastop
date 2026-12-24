@@ -198,7 +198,8 @@ enrollment:
 ```
 
 `POST /v1/ticket-keys` needs the latest certificate of a rental that is not
-revoked, like a renewal. Without `configMapName` it answers 404.
+revoked, like a renewal. The one before it works until the next renewal, because
+the rental may not have received the new one. Without `configMapName` it answers 404.
 
 The file is read on every call, so a change of the ConfigMap needs no rollout.
 The kubelet brings it into the pods within about two minutes, not into all of them
@@ -293,7 +294,7 @@ you create it. A load balancer in front of the Service must pass TLS through.
 | 429 | More than 5 starts in 10 minutes or 50 in a day, or calls within 5 seconds | Calls again after `Retry-After` |
 | 502, 503, 504 | Cloudflare or Kubernetes failed | Calls again after `Retry-After` |
 | 409 | This `launchId` was used before | Calls again with a new one |
-| 401 | No valid certificate, or a newer one was issued | Calls again with its latest certificate |
+| 401 | No valid certificate, or it is older than the last two | Calls again with its latest certificate |
 | 400, 403 | Bad request, the rental is not active, or the tunnel is not its own | Does not repeat it |
 
 Every token that was given out has a VastConnectorLaunch, which holds no secret

@@ -390,7 +390,7 @@ required before changing behavior:
     the operator writes `spec`, the service writes `status`. It keeps no state;
     `_claim` spends a credential on one CSR with a compare-and-swap.
     `ticket_keys.py` checks the JWK Set of the Gateway that `/v1/ticket-keys`
-    serves, on every call; `shared/pool/tickets.py` of the workers reads it.
+    serves, on every call; the agent in the rental reads it.
     `worker_cert.py` holds the CSR and certificate checks. The issuer and its
     approval policy live in the GitOps repo, `infrastructure/base/gpu-pki`;
     `tests/pki.py` repeats that policy, so change both.
@@ -413,7 +413,8 @@ required before changing behavior:
     Cloudflare answered and before the token is sent. Keep that order.
     Do not trust the status of a VastTunnel: it lives in the namespace of the
     workload, so the broker compares the name of the tunnel at Cloudflare with the
-    route in the VastEnrollment. Only the latest certificate of a worker counts.
+    route in the VastEnrollment. The latest certificate of a worker counts, and the one
+    before it until the next renewal: the worker may not have got the new one.
 
 5p. **`launch_timeout.py`** — `verdict` decides on freshly read Vast.ai state
     whether a rental is late and stores `status.launchTimedOut`; `problems.py`

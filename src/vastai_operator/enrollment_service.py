@@ -556,7 +556,8 @@ class EnrollmentHandler(Handler):
         if not self.server.service.ticket_issuer:
             raise Answer(404, "not found")
         (launch_id,) = strings(body, "launchId")
-        return self.server.service.ticket_keys(launch_id, self._certificate())
+        keys: dict[str, str] = self.server.service.ticket_keys(launch_id, self._certificate())
+        return keys
 
     def _certificate(self) -> bytes:
         certificate = self.peer_certificate()
