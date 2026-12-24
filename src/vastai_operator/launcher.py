@@ -16,6 +16,7 @@ from . import enrollment, releases, spend, surge
 from .leadership import NotSentError
 from .operations import Journal, rental_record
 from .resolver import (
+    DiskTooSmall,
     OrderPick,
     TemplateSpec,
     fetch_order_candidates,
@@ -75,7 +76,8 @@ async def check_budget(
     """Before a rental is destroyed to replace it: would the new one fit?
 
     Returns the offers that do, for :func:`launch_instance`, and holds the room
-    for them. None without a limit. ``where`` has the offers and machines the
+    for them. None without a limit; then only offers with too small a disk for the
+    template keep the rental. ``where`` has the offers and machines the
     launch will keep off. By default the offer of the old rental comes last: a
     group pins it, and it has usually left the Order.
 
@@ -84,8 +86,6 @@ async def check_budget(
     ``template`` is needed for a versioned reference; its disk is part of the price.
     """
     budget = await spend.open_budget(client, spec, journal)
-    if not budget.limits:
-        return None
     ref, order_ref, seen = journal.ref, spec["orderRef"], journal.seen
     if where is None:
         offers, hosts = surge.sibling_occupancy(spec, ref.namespace, ref.name)
@@ -97,11 +97,15 @@ async def check_budget(
         candidates = fetch_order_candidates(
             ref.namespace, order_ref["name"], offer_id=order_ref.get("offerId"),
             exclude=where["exclude_offers"], avoid=where["avoid_offers"],
-            exclude_hosts=where["exclude_hosts"],
+            exclude_hosts=where["exclude_hosts"], min_disk_gb=template.disk_gb,
         )
     except kopf.TemporaryError as exc:
+        if not budget.limits and not isinstance(exc, DiskTooSmall):
+            return None
         # Nothing to launch from, so nothing is given up for it either.
         raise spend.LaunchHeld(f"keeping the rental: {exc}", delay=60) from exc
+    if not budget.limits:
+        return None
     failed = seen.get("machineId") if machine_failed else None
     if failed is not None:
         candidates.sort(key=lambda pick: pick.machine_id == int(failed))
@@ -164,6 +168,7 @@ async def launch_instance(
     candidates = offers or fetch_order_candidates(
         namespace, order_ref["name"], offer_id=order_ref.get("offerId"),
         exclude=set(exclude_offers), avoid=set(avoid_offers), exclude_hosts=set(exclude_hosts),
+        min_disk_gb=template.disk_gb,
     )
 
     await journal.open(client)

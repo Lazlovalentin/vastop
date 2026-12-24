@@ -324,8 +324,8 @@ spec:
                   type: string
                   nullable: true
                   description: |
-                    Why a blue-green or rollover replacement is not running yet
-                    (no maxSurge slot in the group, or its launch failed).
+                    Why the rental is not replaced yet (no maxSurge slot in the
+                    group, no offer that fits, or the launch failed).
                 hostId:
                   type: integer
                   nullable: true

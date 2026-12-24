@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from tests.fake_k8s import FakeK8s
-from vastai_operator import operations
+from vastai_operator import operations, resolver
 from vastai_operator.health import HealthCheckConfig, probe
 from vastai_operator.vast_client import InstanceState
 
@@ -477,6 +477,7 @@ async def test_recreate_destroys_old_instance_first(
                   spec={"templateRef": {"name": "t"}, "orderRef": {"name": "o"}},
                   status={"instanceId": 123, "workerHealthy": False, "healthFailureCount": 3})
     monkeypatch.setattr(operations, "_custom", lambda: k8s)
+    monkeypatch.setattr(resolver, "_custom", lambda: k8s)
     monkeypatch.setattr(alert, "_custom", lambda: k8s)
 
     new_id = await alert._do_recreate(

@@ -77,6 +77,10 @@ class OrderPick:
         return f"{self.name}@{self.generation}#{self.offer_id}"
 
 
+class DiskTooSmall(kopf.TemporaryError):
+    """The Order has offers, but none with the disk the template asks for."""
+
+
 def _custom() -> k8s_client.CustomObjectsApi:
     return k8s_client.CustomObjectsApi()
 
@@ -186,6 +190,11 @@ def _pick(name: str, order: dict[str, Any], entry: dict[str, Any]) -> OrderPick:
     )
 
 
+def _has_disk(entry: dict[str, Any], min_disk_gb: float) -> bool:
+    disk = entry.get("diskSpace")
+    return disk is None or float(disk) >= min_disk_gb
+
+
 def _find_offer(offers: list[dict[str, Any]], offer_id: int) -> dict[str, Any] | None:
     return next((o for o in offers if int(o["id"]) == offer_id), None)
 
@@ -197,6 +206,7 @@ def fetch_order_candidates(
     exclude: set[int] | frozenset[int] = frozenset(),
     avoid: set[int] | frozenset[int] = frozenset(),
     exclude_hosts: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+    min_disk_gb: float = 0,
 ) -> list[OrderPick]:
     """Offers the referenced VastOrder currently knows about, best first.
 
@@ -213,10 +223,14 @@ def fetch_order_candidates(
     offers on a machine the Order remembers as failed go behind those.
     ``exclude_hosts`` drops offers on a machine/host a sibling replica uses,
     as ``("hostId", 7)`` / ``("machineId", 70)`` pairs.
+    ``min_disk_gb`` is the disk of the template. Vast.ai rents a machine with less
+    and cuts the disk without an error, so these offers are dropped, and
+    DiskTooSmall is raised when no other is left. An unknown disk passes.
 
     A pin that is excluded or avoided is the offer this instance rents (a
     replacement) or just left (a restart): the whole pool is used instead, as
-    it is when the pinned offer is on a machine remembered as failed.
+    it is when the pinned offer is on a machine remembered as failed or has too
+    small a disk.
     """
     order = _read_order(namespace, name)
     published = order.get("status") or {}
@@ -238,19 +252,29 @@ def fetch_order_candidates(
                 f"VastOrder {namespace}/{name} offer {offer_id} no longer available",
                 delay=60,
             )
-        if match.get("machineId") not in failed_machines.recent(published):
+        failed = match.get("machineId") in failed_machines.recent(published)
+        if not failed and _has_disk(match, min_disk_gb):
             return [_pick(name, order, match)]
 
     # Only failed and avoided offers move: the Order already published its offers
     # best-first (preferred subdivision, then price). Re-sorting by price
     # here would undo the placement preference.
     ranked = failed_machines.rank(offers, published, avoid)
-    picks = [_pick(name, order, o) for o in ranked if int(o["id"]) not in exclude]
-    if not picks:
+    usable = [o for o in ranked if int(o["id"]) not in exclude]
+    if not usable:
         raise kopf.TemporaryError(
             f"VastOrder {namespace}/{name} has no usable matching offers yet", delay=60
         )
-    return picks
+    fitting = [o for o in usable if _has_disk(o, min_disk_gb)]
+    if not fitting:
+        largest = max(float(o["diskSpace"]) for o in usable)
+        raise DiskTooSmall(
+            f"VastOrder {namespace}/{name}: the template needs a disk of {min_disk_gb:g} GB, "
+            f"the largest on offer has {largest:.1f} GB; set machine.minDiskGB of the order "
+            f"to at least {min_disk_gb:g}",
+            delay=60,
+        )
+    return [_pick(name, order, o) for o in fitting]
 
 
 def fetch_order_pick(
