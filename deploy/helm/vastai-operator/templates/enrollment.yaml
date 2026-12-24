@@ -140,6 +140,10 @@ spec:
               value: {{ required "enrollment.trustDomain is required" .trustDomain | quote }}
             - name: VAST_ENROLLMENT_ISSUER
               value: {{ .issuer | quote }}
+            {{- if .ticketKeys.configMapName }}
+            - name: VAST_TICKET_ISSUER
+              value: {{ required "enrollment.ticketKeys.issuer is required" .ticketKeys.issuer | quote }}
+            {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: https, scheme: HTTPS}
           livenessProbe:
@@ -149,6 +153,9 @@ spec:
           volumeMounts:
             - {name: tls, mountPath: /etc/enrollment/tls, readOnly: true}
             - {name: trust, mountPath: /etc/enrollment/trust, readOnly: true}
+            {{- if .ticketKeys.configMapName }}
+            - {name: ticket-keys, mountPath: /etc/enrollment/ticket-keys, readOnly: true}
+            {{- end }}
           resources:
             {{- toYaml .resources | nindent 12 }}
           securityContext:
@@ -160,5 +167,16 @@ spec:
         - name: trust
           configMap:
             name: {{ .trustConfigMapName }}
+        {{- with .ticketKeys }}
+        {{- if .configMapName }}
+        - name: ticket-keys
+          configMap:
+            name: {{ .configMapName }}
+            # Without it only the ticket keys are missing. Certificates go on.
+            optional: true
+            items:
+              - {key: {{ .key | quote }}, path: jwks.json}
+        {{- end }}
+        {{- end }}
 {{- end }}
 {{- end }}

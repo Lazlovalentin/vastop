@@ -13,6 +13,9 @@ Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade
   certificate, off by default (chart value `cloudflare.broker`). The broker is a
   Deployment of its own with its own ServiceAccount and Cloudflare token; every
   token given out is recorded as a VastConnectorLaunch. Apply the CRDs first.
+- The enrollment service can give rentals the public keys of the Gateway tickets
+  (`POST /v1/ticket-keys`), off by default (chart value `enrollment.ticketKeys`).
+  They come from a ConfigMap and change without a rollout.
 
 ## 0.11.0
 

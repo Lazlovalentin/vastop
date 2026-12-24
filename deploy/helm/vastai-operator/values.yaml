@@ -135,6 +135,11 @@ enrollment:
   replicas: 2
   tlsSecretName: ""             # server certificate for the host in url
   trustConfigMapName: gpu-worker-trust  # ca.crt: the CA(s) of worker certificates
+  # Gives rentals the public keys of the Gateway tickets. Off without a ConfigMap.
+  ticketKeys:
+    configMapName: ""           # in this namespace, a JWK Set with public keys only
+    key: jwks.json
+    issuer: ""                  # POOL_TICKET_ISSUER of the Gateway
   service:
     # TLS must reach the pod untouched: renewals authenticate with it.
     type: ClusterIP
