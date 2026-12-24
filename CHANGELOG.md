@@ -5,7 +5,7 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
-## Unreleased
+## 0.11.1
 
 ### Fixed
 
