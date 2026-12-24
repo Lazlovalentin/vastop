@@ -8,7 +8,7 @@ spec:
   gpu:
     count: 1            # any model — no names filter
   machine:
-    minDiskGB: 16
+    minDiskGB: 32
     minDownloadMbps: 50
   price:
     maxPerHour: 0.30

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from tests.fake_k8s import FakeK8s
-from vastai_operator import operations
+from vastai_operator import operations, resolver
 
 
 @pytest.fixture(autouse=True)
@@ -329,6 +329,7 @@ async def test_image_tag_change_drives_instance_recreate(
     k8s = FakeK8s()
     k8s.add("vastinstances", "inst", metadata={"uid": "uid-1"}, status={"instanceId": 1111})
     monkeypatch.setattr(operations, "_custom", lambda: k8s)
+    monkeypatch.setattr(resolver, "_custom", lambda: k8s)
     patch_obj = _Patch()
     await instance._sync(
         spec={

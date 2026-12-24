@@ -11,7 +11,7 @@ spec:
     count: 1
     minVramGB: 24
   machine:
-    minDiskGB: 48
+    minDiskGB: 100
     minDownloadMbps: 100
     minUploadMbps: 50
     minCpuCores: 4

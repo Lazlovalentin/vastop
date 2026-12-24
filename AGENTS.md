@@ -620,8 +620,11 @@ and is set directly by the handler.
   after the destroy and before the launch. A new reason that is not the machine's
   fault belongs in `problems.machine_at_fault`.
 - **Vast.ai cuts the disk to what the machine has.** Asked for 100 GB, a rental got
-  46.8 GB and no error (seen live 2026-12-23). The VastOrder must ask for at least the
-  disk of the template (`diskGB`, 32 by default); the operator does not compare them.
+  46.8 GB and no error (seen live 2026-12-23). `fetch_order_candidates(min_disk_gb=)`
+  drops offers whose `diskSpace` is below the template's `diskGB` (32 by default) and
+  raises `DiskTooSmall` when none is left; `check_budget` raises it before a destroy,
+  also without a limit. An offer without `diskSpace` passes. A group still pins such
+  an offer; the launch then takes another one that no sibling holds.
 - **Never compute a launch timeout from the stored phase.** After a downtime of the
   operator the rental may be running by now.
 - **The user endpoint returns personal data.** Never log its answer, an error text

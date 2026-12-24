@@ -67,6 +67,9 @@ spec:
                     minDiskGB:
                       type: number
                       minimum: 8
+                      description: |
+                        Set it to at least the diskGB of the template: an offer with
+                        a smaller disk is not rented.
                     minDownloadMbps:
                       type: number
                     minUploadMbps:

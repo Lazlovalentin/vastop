@@ -5,6 +5,21 @@ Releases are cut by pushing a `vX.Y.Z` tag: CI publishes the image
 `ghcr.io/lazlovalentin/vastai-operator` and a GitHub Release with the chart.
 Upgrade notes for 0.3.9 → 0.4/0.5: [docs/upgrade-0.3.9-to-0.4.md](docs/upgrade-0.3.9-to-0.4.md).
 
+## Unreleased
+
+### Fixed
+
+- An offer with a smaller disk than the template's `diskGB` is no longer rented.
+  Vast.ai cut the disk to what the machine has, without an error. Another offer of the
+  order is used; without one nothing is launched, a serving rental is kept, and the
+  status says why.
+
+### Changed
+
+- **Set `machine.minDiskGB` of every VastOrder to at least the `diskGB` of the templates
+  launched through it.** With a lower value the order can list only offers that are too
+  small, and nothing is launched.
+
 ## 0.11.0
 
 Apply the CRDs before the upgrade: Helm does not update them, and the API server

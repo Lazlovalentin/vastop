@@ -10,7 +10,7 @@ import kopf
 import pytest
 
 from tests.fake_k8s import FakeK8s, OpenJournal
-from vastai_operator import operations
+from vastai_operator import operations, resolver
 
 
 @pytest.fixture(autouse=True)
@@ -462,6 +462,7 @@ async def test_sync_status_triggers_recreate_on_drift(
     k8s = FakeK8s()
     k8s.add("vastinstances", "inst", metadata={"uid": "uid-1"}, status={"instanceId": 111})
     monkeypatch.setattr(operations, "_custom", lambda: k8s)
+    monkeypatch.setattr(resolver, "_custom", lambda: k8s)
     patch_obj = _Patch()
     await instance._sync(
         spec={"templateRef": {"name": "t"}, "orderRef": {"name": "o"}},

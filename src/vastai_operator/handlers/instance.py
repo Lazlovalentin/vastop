@@ -29,6 +29,7 @@ from ..problems import (
 )
 from ..releases import TemplateUnresolved, launch_request
 from ..resolver import (
+    DiskTooSmall,
     OrderPick,
     TemplateSpec,
     fetch_template,
@@ -207,7 +208,7 @@ async def _launch_and_patch(
             )
     except LaunchError as exc:
         raise kopf.TemporaryError(str(exc), delay=60) from exc
-    except SpendLimitReached as exc:
+    except (SpendLimitReached, DiskTooSmall) as exc:
         patch.status["message"] = f"Not launched: {exc}"
         raise
 
@@ -415,11 +416,15 @@ async def _check_budget(
     machine_failed: bool = False,
 ) -> list[OrderPick] | None:
     """The last check before a destroy: a refusal must not cost the rental."""
-    with _refusal_shown(status, patch, ref, "The rental is kept instead of replaced: "):
-        return await check_budget(
-            client, spec, Journal(ref, operations.SERVING, status),
-            where=where, machine_failed=machine_failed, template=template,
-        )
+    try:
+        with _refusal_shown(status, patch, ref, "The rental is kept instead of replaced: "):
+            return await check_budget(
+                client, spec, Journal(ref, operations.SERVING, status),
+                where=where, machine_failed=machine_failed, template=template,
+            )
+    except LaunchHeld as exc:
+        patch.status["replacementWait"] = str(exc)
+        raise
 
 
 def _observe_only_lifted(diff: kopf.Diff) -> bool:
@@ -1242,7 +1247,7 @@ async def _maybe_rollover(
                          "because no replacement may be rented: ",
             ),
         )
-    except SpendLimitReached as exc:
+    except (SpendLimitReached, DiskTooSmall) as exc:
         logger.error("Rental %s ends at %s without a replacement: %s", state.id, ends, exc)
         patch.status["replacementWait"] = f"Rental ends at {ends}, no replacement: {exc}"
 
